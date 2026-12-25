@@ -662,15 +662,10 @@ class ShowSettingsDialog(QDialog):
         tabs.addTab(def_scroll, "Per-Cue Defaults")
 
         root_l.addWidget(tabs, 1)
-        btns = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.button(QDialogButtonBox.Apply).clicked.connect(self._on_apply_clicked)
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         btns.accepted.connect(self._on_ok_clicked)
         btns.rejected.connect(self.close)
         root_l.addWidget(btns)
-
-    def _on_apply_clicked(self) -> None:
-        self.apply()
-        self.settings_applied.emit()
 
     def _on_ok_clicked(self) -> None:
         self.apply()
@@ -2583,7 +2578,7 @@ class ShowCueMainWindow(QMainWindow):
                 "background-color: #1E5631; color: #E6ECE8; padding: 3px 8px; border-radius: 3px; font-weight: 700;"
             )
         else:
-            self.spacebar_led.setText("TEXT INPUT (Esc=Stop)")
+            self.spacebar_led.setText("TEXT INPUT")
             self.spacebar_led.setStyleSheet(
                 "background-color: #6B4C11; color: #E6ECE8; padding: 3px 8px; border-radius: 3px; font-weight: 700;"
             )
@@ -2869,6 +2864,8 @@ class ShowCueMainWindow(QMainWindow):
             children=[c.id for c in chosen],
             expanded=True,
         )
+        st = self.engine.show.settings
+        grp.follow_mode = st.default_follow_by_type.get("group", st.default_follow_mode)
         self.undo_stack.push(GroupCuesCommand(self.cue_model, self.engine, grp, [c.id for c in chosen]))
 
         g_row = self.cue_model.row_for_cue(grp.id)
@@ -2983,6 +2980,7 @@ class ShowCueMainWindow(QMainWindow):
         cue.follow_mode = st.default_follow_by_type.get(cue_type, st.default_follow_mode)
         if isinstance(cue, LightCue):
             cue.fade_time_ms = st.default_light_fade_ms
+            cue.duration_ms = st.default_light_fade_ms
         if cue_type in ("start", "load", "stop", "goto") and sel is not None:
             cue.target_cue_id = sel.id
         insert_idx = len(self.engine.show.cues)
@@ -3033,8 +3031,11 @@ class ShowCueMainWindow(QMainWindow):
         self.toggle_inspector_btn.setText("▸ Inspector" if hidden else "▾ Inspector")
 
     def _open_settings_dialog(self) -> None:
-        if getattr(self, "_settings_dlg", None) is None:
-            self._settings_dlg = ShowSettingsDialog(self.engine.show, self)
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is None or not dlg.isVisible():
+            if dlg is not None:
+                dlg.deleteLater()
+            dlg = ShowSettingsDialog(self.engine.show, self)
 
             def _on_applied() -> None:
                 self.artnet.configure_from_show(self.engine.show)
@@ -3043,11 +3044,12 @@ class ShowCueMainWindow(QMainWindow):
                 if isinstance(sel, OscCue):
                     self._sync_inspector_to_cue(sel)
 
-            self._settings_dlg.settings_applied.connect(_on_applied)
-            self._settings_dlg.settings_applied.connect(self._schedule_preflight)
-        self._settings_dlg.show()
-        self._settings_dlg.raise_()
-        self._settings_dlg.activateWindow()
+            dlg.settings_applied.connect(_on_applied)
+            dlg.settings_applied.connect(self._schedule_preflight)
+            self._settings_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _schedule_preflight(self) -> None:
         if hasattr(self, "_preflight_timer") and not self._preflight_timer.isActive():
@@ -3129,6 +3131,9 @@ class ShowCueMainWindow(QMainWindow):
             duration_ms=int(fade_ms),
             fixture_states=copy.deepcopy(fixture_states),
         )
+        matched_color = self.light_inspector.matched_row_color()
+        if matched_color:
+            cue.row_color = matched_color
         st = self.engine.show.settings
         cue.follow_mode = st.default_follow_by_type.get("light", st.default_follow_mode)
         sel = self._selected_cue()
