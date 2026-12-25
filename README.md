@@ -2,6 +2,14 @@
 
 **QCue LX** is the lightweight, lights-only macOS edition of QCue focused on **40 Hz Art-Net DMX lighting**, **Chases**, **Cue Sequencing**, **OSC/MIDI Show Control**, **Trigger Cards**, and a **Local-Network Web Remote** — without audio, video, GStreamer, FFmpeg, or OpenGL dependencies.
 
+## Screenshots
+
+### Main Booth Window
+![QCue LX Main Window](docs/screenshots/qcue-lx-main.png)
+
+### Web Remote (Cue List & Cards)
+![QCue LX Web Remote](docs/screenshots/qcue-lx-web-remote.png)
+
 ## Show File Interoperability (`.cueshow`)
 
 - QCue LX uses the exact same `.cueshow` JSON schema as full QCue.
