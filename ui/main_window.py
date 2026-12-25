@@ -1,0 +1,3497 @@
+"""Primary operator shell for QCue LX: GO/Panic, Cue Table, Active Cues, Lighting/Chase/Group/OSC/Cards Inspectors."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QKeySequence, QShortcut, QUndoCommand, QUndoStack
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTabBar,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.artnet import ArtNetEngine
+from core.engine import CueEngine
+from core.osc_midi import OscMidiBridge
+from core.preflight import run_preflight, summarize_issues
+from core.show_model import (
+    BaseCue,
+    ChaseCue,
+    CueState,
+    GotoCue,
+    GroupCue,
+    GroupMode,
+    LightCue,
+    LoadCue,
+    MemoCue,
+    OscCue,
+    Show,
+    StartCue,
+    StopCue,
+    WaitCue,
+    autosave_path,
+    create_default_show,
+    effective_cue_duration_ms,
+    load_show,
+    save_show,
+)
+from ui.cue_table import CueTableModel, CueTableView, HotkeyEdit
+from core.web_remote import WebRemoteServer
+from ui.cards_inspector import CardsInspectorWidget
+from ui.group_inspector import GroupInspectorWidget
+from ui.light_inspector import LightInspectorWidget
+from ui.slider_utils import make_toggle_button
+
+
+def format_mm_ss_ms(ms: float | int) -> str:
+    """Format milliseconds as MM:SS:MS (00:00:000)."""
+    total_ms = max(0, int(round(ms)))
+    m, rem = divmod(total_ms, 60_000)
+    s, ms_rem = divmod(rem, 1000)
+    return f"{m:02d}:{s:02d}:{ms_rem:03d}"
+
+
+def _load_recent_shows() -> list[str]:
+    settings = QSettings("QCue", "QCueLX")
+    raw = settings.value("recent_shows", []) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in raw:
+        sp = str(p).strip()
+        if sp:
+            pp = Path(sp)
+            if pp.exists() and not pp.name.startswith("._"):
+                rp = str(pp.resolve())
+                if rp not in seen:
+                    seen.add(rp)
+                    out.append(rp)
+
+    # Autoscan app root folder (and current working directory) for existing .cueshow files
+    app_root = Path(__file__).resolve().parent.parent
+    scan_dirs = [app_root]
+    cwd = Path.cwd()
+    if cwd.resolve() != app_root.resolve():
+        scan_dirs.append(cwd)
+    for d in scan_dirs:
+        if not d.exists():
+            continue
+        for f in sorted(d.glob("*.cueshow"), key=lambda x: x.stat().st_mtime, reverse=True):
+            if f.name.startswith("._"):
+                continue
+            rp = str(f.resolve())
+            if rp not in seen:
+                seen.add(rp)
+                out.append(rp)
+    return out
+
+
+def _remember_recent_show(path: Path) -> None:
+    resolved = str(path.resolve())
+    items = [p for p in _load_recent_shows() if p != resolved]
+    items.insert(0, resolved)
+    QSettings("QCue", "QCueLX").setValue("recent_shows", items[:20])
+
+
+def _remove_recent_show(path_str: str) -> None:
+    items = [p for p in _load_recent_shows() if p != path_str]
+    QSettings("QCue", "QCueLX").setValue("recent_shows", items)
+
+
+class SavedShowsDialog(QDialog):
+    """Startup & File-menu Saved Shows Manager to open a saved .cueshow or start a new show."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("QCue LX — Saved Shows Manager")
+        self.resize(540, 360)
+        self.selected_path: Path | None = None
+        self.create_new: bool = False
+
+        layout = QVBoxLayout(self)
+        hdr = QLabel("Select a saved show to open, or start a new show:")
+        hdr.setStyleSheet("font-weight: 700; color: #50C878;")
+        layout.addWidget(hdr)
+
+        self.shows_list = QListWidget()
+        self.shows_list.itemDoubleClicked.connect(lambda _it: self._open_selected())
+        layout.addWidget(self.shows_list, 1)
+
+        btn_row = QHBoxLayout()
+        self.open_btn = QPushButton("Open Selected")
+        self.open_btn.setDefault(True)
+        self.open_btn.setStyleSheet(
+            "QPushButton:enabled { background-color: #3E9E63; color: #000000; border: 1px solid #50C878; font-weight: 700; }"
+            "QPushButton:enabled:hover { background-color: #4BB574; }"
+            "QPushButton:disabled { color: #55635A; }"
+        )
+        self.new_btn = QPushButton("New Show")
+        self.browse_btn = QPushButton("Browse...")
+        self.remove_btn = QPushButton("Remove")
+        self.remove_btn.setStyleSheet(
+            "QPushButton:enabled { background-color: #3D1212; color: #FCA5A5; border: 1px solid #B91C1C; }"
+            "QPushButton:enabled:hover { background-color: #5C1A1A; border-color: #EF4444; }"
+            "QPushButton:disabled { color: #55635A; }"
+        )
+        for b in (self.remove_btn, self.new_btn, self.browse_btn, self.open_btn):
+            btn_row.addWidget(b)
+        layout.addLayout(btn_row)
+
+        self.open_btn.clicked.connect(self._open_selected)
+        self.new_btn.clicked.connect(self._start_new)
+        self.browse_btn.clicked.connect(self._browse)
+        self.remove_btn.clicked.connect(self._remove_selected)
+
+        self._populate()
+
+    def _populate(self) -> None:
+        self.shows_list.clear()
+        for sp in _load_recent_shows():
+            p = Path(sp)
+            item = QListWidgetItem(f"{p.stem}   —   {p}")
+            item.setData(Qt.UserRole, sp)
+            self.shows_list.addItem(item)
+        if self.shows_list.count() > 0:
+            self.shows_list.setCurrentRow(0)
+        self.open_btn.setEnabled(self.shows_list.count() > 0)
+        self.remove_btn.setEnabled(self.shows_list.count() > 0)
+
+    def _open_selected(self) -> None:
+        item = self.shows_list.currentItem()
+        if item is None:
+            return
+        p = Path(str(item.data(Qt.UserRole)))
+        if p.exists():
+            self.selected_path = p
+            self.create_new = False
+            self.accept()
+
+    def _start_new(self) -> None:
+        self.selected_path = None
+        self.create_new = True
+        self.accept()
+
+    def _browse(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Open ShowCue Project", "", "ShowCue (*.cueshow)")
+        if path:
+            p = Path(path)
+            _remember_recent_show(p)
+            self.selected_path = p
+            self.create_new = False
+            self.accept()
+
+    def _remove_selected(self) -> None:
+        item = self.shows_list.currentItem()
+        if item is None:
+            return
+        _remove_recent_show(str(item.data(Qt.UserRole)))
+        self._populate()
+
+
+class EditCueFieldCommand(QUndoCommand):
+    """QUndoCommand for reversible single-field cue edits."""
+
+    def __init__(self, model: CueTableModel, show: Show, cue_id: str, field: str, old_val, new_val) -> None:
+        super().__init__(f"Edit {field}")
+        self._model = model
+        self._show = show
+        self._cue_id = cue_id
+        self._field = field
+        self._old = old_val
+        self._new = new_val
+
+    def redo(self) -> None:
+        cue = self._show.get_cue(self._cue_id)
+        if cue is not None:
+            setattr(cue, self._field, self._new)
+            self._model.refresh_cue(self._cue_id)
+
+    def undo(self) -> None:
+        cue = self._show.get_cue(self._cue_id)
+        if cue is not None:
+            setattr(cue, self._field, self._old)
+            self._model.refresh_cue(self._cue_id)
+
+
+class InsertCueCommand(QUndoCommand):
+    """QUndoCommand for adding a cue at an index."""
+
+    def __init__(self, model: CueTableModel, engine: CueEngine, cue: BaseCue, index: int) -> None:
+        super().__init__(f"Add cue {cue.number}")
+        self._model = model
+        self._engine = engine
+        self._cue = cue
+        self._index = index
+
+    def redo(self) -> None:
+        self._engine.show.cues.insert(self._index, self._cue)
+        self._model.refresh_all()
+        self._engine.set_standby(self._cue.id)
+
+    def undo(self) -> None:
+        idx = self._engine.show.cue_index(self._cue.id)
+        if idx >= 0:
+            self._engine.show.cues.pop(idx)
+            self._model.refresh_all()
+
+
+class DeleteCueCommand(QUndoCommand):
+    """QUndoCommand for deleting one or more selected cues (restoring group memberships on undo)."""
+
+    def __init__(self, model: CueTableModel, engine: CueEngine, entries: list[tuple[BaseCue, int, list[str]]]) -> None:
+        label = f"Delete cue {entries[0][0].number}" if len(entries) == 1 else f"Delete {len(entries)} cues"
+        super().__init__(label)
+        self._model = model
+        self._engine = engine
+        # entries: list of (cue, original_index_in_show_cues, group_ids_containing_cue)
+        self._entries = sorted(entries, key=lambda e: e[1])
+
+    def redo(self) -> None:
+        ids = {c.id for c, _, _ in self._entries}
+        for cid in ids:
+            self._engine.show.remove_from_all_groups(cid)
+        self._engine.show.cues = [c for c in self._engine.show.cues if c.id not in ids]
+        self._model.refresh_all()
+
+    def undo(self) -> None:
+        for cue, orig_idx, gids in self._entries:
+            self._engine.show.cues.insert(min(orig_idx, len(self._engine.show.cues)), cue)
+            for gid in gids:
+                grp = self._engine.show.get_cue(gid)
+                if isinstance(grp, GroupCue) and cue.id not in grp.children:
+                    grp.children.append(cue.id)
+        self._model.refresh_all()
+
+
+class MoveIntoGroupCommand(QUndoCommand):
+    """QUndoCommand for moving a cue into an existing GroupCue."""
+
+    def __init__(self, model: CueTableModel, engine: CueEngine, cue_id: str, target_group_id: str) -> None:
+        super().__init__("Move cue into group")
+        self._model = model
+        self._engine = engine
+        self._cue_id = cue_id
+        self._target_gid = target_group_id
+        self._prev_snapshot: list[BaseCue] = []
+        self._prev_children: dict[str, list[str]] = {}
+
+    def redo(self) -> None:
+        show = self._engine.show
+        self._prev_snapshot = list(show.cues)
+        self._prev_children = {c.id: list(c.children) for c in show.cues if isinstance(c, GroupCue)}
+        cue = show.get_cue(self._cue_id)
+        grp = show.get_cue(self._target_gid)
+        if cue is None or not isinstance(grp, GroupCue) or cue.id == grp.id:
+            return
+        show.remove_from_all_groups(cue.id)
+        if cue.id not in grp.children:
+            grp.children.append(cue.id)
+        grp.expanded = True
+        # Keep cue right after group children
+        remaining = [c for c in show.cues if c.id != cue.id]
+        g_idx = next((i for i, c in enumerate(remaining) if c.id == grp.id), -1)
+        if g_idx >= 0:
+            insert_at = g_idx + 1
+            while insert_at < len(remaining) and remaining[insert_at].id in grp.children:
+                insert_at += 1
+            show.cues = remaining[:insert_at] + [cue] + remaining[insert_at:]
+        self._model.refresh_all()
+
+    def undo(self) -> None:
+        show = self._engine.show
+        if self._prev_snapshot:
+            show.cues = list(self._prev_snapshot)
+            for c in show.cues:
+                if isinstance(c, GroupCue) and c.id in self._prev_children:
+                    c.children = list(self._prev_children[c.id])
+            self._model.refresh_all()
+
+
+class GroupCuesCommand(QUndoCommand):
+    """QUndoCommand for wrapping selected cues into a GroupCue."""
+
+    def __init__(self, model: CueTableModel, engine: CueEngine, group: GroupCue, child_ids: list[str]) -> None:
+        super().__init__(f"Group {len(child_ids)} cues")
+        self._model = model
+        self._engine = engine
+        self._group = group
+        self._child_ids = list(child_ids)
+        self._prev_snapshot: list[BaseCue] = []
+        self._prev_children: dict[str, list[str]] = {}
+
+    def redo(self) -> None:
+        show = self._engine.show
+        self._prev_snapshot = list(show.cues)
+        self._prev_children = {c.id: list(c.children) for c in show.cues if isinstance(c, GroupCue)}
+        for cid in self._child_ids:
+            show.remove_from_all_groups(cid)
+        chosen = [show.get_cue(cid) for cid in self._child_ids]
+        chosen = [c for c in chosen if c is not None]
+        self._group.children = [c.id for c in chosen]
+        if chosen:
+            first_idx = min(show.cue_index(c.id) for c in chosen)
+            chosen_set = {c.id for c in chosen}
+            remaining = [c for c in show.cues if c.id not in chosen_set]
+            insert_at = max(0, min(first_idx, len(remaining)))
+            show.cues = remaining[:insert_at] + [self._group] + chosen + remaining[insert_at:]
+        else:
+            show.cues.append(self._group)
+        self._model.refresh_all()
+
+    def undo(self) -> None:
+        show = self._engine.show
+        show.cues = list(self._prev_snapshot)
+        for c in show.cues:
+            if isinstance(c, GroupCue) and c.id in self._prev_children:
+                c.children = list(self._prev_children[c.id])
+        self._model.refresh_all()
+
+
+class UngroupCommand(QUndoCommand):
+    """QUndoCommand for dissolving a GroupCue while keeping children at top level."""
+
+    def __init__(self, model: CueTableModel, engine: CueEngine, group_id: str) -> None:
+        super().__init__("Ungroup")
+        self._model = model
+        self._engine = engine
+        self._group_id = group_id
+        self._group: GroupCue | None = None
+        self._orig_idx: int = -1
+
+    def redo(self) -> None:
+        show = self._engine.show
+        idx = show.cue_index(self._group_id)
+        grp = show.get_cue(self._group_id)
+        if idx >= 0 and isinstance(grp, GroupCue):
+            self._group = grp
+            self._orig_idx = idx
+            show.cues.pop(idx)
+            self._model.refresh_all()
+
+    def undo(self) -> None:
+        if self._group is not None and self._orig_idx >= 0:
+            self._engine.show.cues.insert(min(self._orig_idx, len(self._engine.show.cues)), self._group)
+            self._model.refresh_all()
+
+
+class ReorderCueCommand(QUndoCommand):
+    """QUndoCommand for drag-reordering cues in the Cue Table, including in/out of GroupCues."""
+
+    def __init__(
+        self,
+        model: CueTableModel,
+        engine: CueEngine,
+        cue_id: str,
+        target_group_id: str | None,
+        target_group_pos: int,
+        target_show_idx: int,
+        table: CueTableView | None = None,
+    ) -> None:
+        super().__init__("Move cue")
+        self._model = model
+        self._engine = engine
+        self._cue_id = cue_id
+        self._target_gid = target_group_id
+        self._target_gpos = target_group_pos
+        self._target_show_idx = target_show_idx
+        self._table = table
+        self._prev_snapshot: list[BaseCue] = []
+        self._prev_children: dict[str, list[str]] = {}
+
+    def redo(self) -> None:
+        show = self._engine.show
+        self._prev_snapshot = list(show.cues)
+        self._prev_children = {c.id: list(c.children) for c in show.cues if isinstance(c, GroupCue)}
+        cue = show.get_cue(self._cue_id)
+        if cue is None:
+            return
+
+        if self._target_gid is not None:
+            grp = show.get_cue(self._target_gid)
+            if not isinstance(grp, GroupCue) or grp.id == cue.id:
+                return
+            # Adjust index if moving within the same group
+            insert_pos = self._target_gpos
+            if cue.id in grp.children:
+                old_pos = grp.children.index(cue.id)
+                if old_pos < insert_pos:
+                    insert_pos -= 1
+            show.remove_from_all_groups(cue.id)
+            insert_pos = max(0, min(insert_pos, len(grp.children)))
+            grp.children.insert(insert_pos, cue.id)
+            grp.expanded = True
+            # Keep show.cues ordered cleanly with the group
+            remaining = [c for c in show.cues if c.id != cue.id]
+            g_idx = next((i for i, c in enumerate(remaining) if c.id == grp.id), -1)
+            if g_idx >= 0:
+                if insert_pos < len(grp.children) - 1:
+                    next_child_id = grp.children[insert_pos + 1]
+                    pos_in_rem = next((i for i, c in enumerate(remaining) if c.id == next_child_id), g_idx + 1)
+                    show.cues = remaining[:pos_in_rem] + [cue] + remaining[pos_in_rem:]
+                else:
+                    at = g_idx + 1
+                    while at < len(remaining) and remaining[at].id in grp.children:
+                        at += 1
+                    show.cues = remaining[:at] + [cue] + remaining[at:]
+        else:
+            # Dropping at top level: remove from any group and place at target_show_idx
+            show.remove_from_all_groups(cue.id)
+            cues = show.cues
+            old_idx = next((i for i, c in enumerate(cues) if c.id == cue.id), -1)
+            if old_idx >= 0:
+                cues.pop(old_idx)
+                dest = self._target_show_idx - (1 if old_idx < self._target_show_idx else 0)
+                dest = max(0, min(dest, len(cues)))
+                cues.insert(dest, cue)
+
+        self._model.refresh_all()
+        if self._table is not None:
+            row = self._model.row_for_cue(cue.id)
+            if row >= 0:
+                self._table.selectRow(row)
+
+    def undo(self) -> None:
+        show = self._engine.show
+        if self._prev_snapshot:
+            show.cues = list(self._prev_snapshot)
+            for c in show.cues:
+                if isinstance(c, GroupCue) and c.id in self._prev_children:
+                    c.children = list(self._prev_children[c.id])
+            self._model.refresh_all()
+            if self._table is not None:
+                row = self._model.row_for_cue(self._cue_id)
+                if row >= 0:
+                    self._table.selectRow(row)
+
+
+class CueSnapshotCommand(QUndoCommand):
+    """QUndoCommand restoring a full cue snapshot for any inspector edit."""
+
+    def __init__(
+        self,
+        win: "ShowCueMainWindow",
+        cue_id: str,
+        before_cue: BaseCue,
+        after_cue: BaseCue,
+        text: str = "Edit Inspector",
+    ) -> None:
+        super().__init__(text)
+        self.win = win
+        self.cue_id = cue_id
+        self.before_cue = copy.deepcopy(before_cue)
+        self.after_cue = copy.deepcopy(after_cue)
+        self._skip_first_redo = True
+
+    def _apply(self, snap: BaseCue) -> None:
+        show = self.win.engine.show
+        idx = show.cue_index(self.cue_id)
+        if idx < 0:
+            return
+        restored = copy.deepcopy(snap)
+        show.cues[idx] = restored
+        self.win._cue_snapshots[self.cue_id] = copy.deepcopy(snap)
+        self.win._restoring_undo = True
+        try:
+            self.win.cue_model.refresh_all()
+            row = self.win.cue_model.row_for_cue(self.cue_id)
+            if row is not None:
+                self.win.cue_table.selectRow(row)
+            self.win._sync_inspector_to_cue(restored)
+        finally:
+            self.win._restoring_undo = False
+
+    def undo(self) -> None:
+        self._apply(self.before_cue)
+
+    def redo(self) -> None:
+        if self._skip_first_redo:
+            self._skip_first_redo = False
+            return
+        self._apply(self.after_cue)
+
+
+class ShowPatchSnapshotCommand(QUndoCommand):
+    """QUndoCommand restoring Light Patch, Fixture Groups, Custom Profiles, and Surfaces."""
+
+    def __init__(
+        self,
+        win: "ShowCueMainWindow",
+        before_snap: dict[str, Any],
+        after_snap: dict[str, Any],
+        text: str = "Edit Patch",
+    ) -> None:
+        super().__init__(text)
+        self.win = win
+        self.before_snap = copy.deepcopy(before_snap)
+        self.after_snap = copy.deepcopy(after_snap)
+        self._skip_first_redo = True
+
+    def _apply(self, snap: dict[str, Any]) -> None:
+        show = self.win.engine.show
+        show.patch = copy.deepcopy(snap["patch"])
+        show.fixture_groups = copy.deepcopy(snap["fixture_groups"])
+        show.custom_profiles = copy.deepcopy(snap["custom_profiles"])
+        show.surfaces = copy.deepcopy(snap["surfaces"])
+        if "zones" in snap:
+            show.zones = copy.deepcopy(snap["zones"])
+        if "chase_presets" in snap:
+            show.chase_presets = copy.deepcopy(snap["chase_presets"])
+        self.win._patch_snapshot = copy.deepcopy(snap)
+        self.win._restoring_undo = True
+        try:
+            self.win.artnet.configure_from_show(show)
+            self.win.light_inspector.bind_show(show)
+            sel = self.win._selected_cue()
+            if sel is not None:
+                self.win._sync_inspector_to_cue(sel)
+        finally:
+            self.win._restoring_undo = False
+
+    def undo(self) -> None:
+        self._apply(self.before_snap)
+
+    def redo(self) -> None:
+        if self._skip_first_redo:
+            self._skip_first_redo = False
+            return
+        self._apply(self.after_snap)
+
+
+class ShowSettingsDialog(QDialog):
+    """Non-modal Show Settings dialog: Art-Net & Per-Cue-Type Defaults."""
+
+    settings_applied = Signal()
+
+    def __init__(self, show: Show, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Show Settings & Defaults")
+        self.setModal(False)
+        self.resize(500, 420)
+        self._show = show
+        root_l = QVBoxLayout(self)
+        tabs = QTabWidget()
+
+        # Tab 1: General & Art-Net
+        gen_w = QWidget()
+        layout = QFormLayout(gen_w)
+        self.ip_edit = QLineEdit(show.settings.artnet_interface_ip)
+        self.ip_edit.setToolTip("Local network adapter IP on this computer (0.0.0.0 = auto)")
+        self.subnet_edit = QLineEdit(getattr(show.settings, "artnet_subnet_mask", "255.255.255.0"))
+        self.target_edit = QLineEdit(show.settings.artnet_targets.get("0", "192.168.0.123"))
+        self.target_edit.setToolTip("IP address of your Art-Net DMX node/device for Universe 0")
+        self.auto_number_chk = make_toggle_button("Auto-number new cues")
+        self.auto_number_chk.setChecked(bool(getattr(show.settings, "auto_number_cues", True)))
+
+        self.panic_spin = QSpinBox()
+        self.panic_spin.setRange(0, 15000)
+        self.panic_spin.setSuffix(" ms")
+        self.panic_spin.setValue(show.settings.panic_fade_ms)
+        self.debounce_spin = QSpinBox()
+        self.debounce_spin.setRange(0, 9999)
+        self.debounce_spin.setSuffix(" ms")
+        self.debounce_spin.setToolTip("Prevents accidental double-taps of Spacebar/GO (set to 0 ms to disable)")
+        self.debounce_spin.setValue(show.settings.go_debounce_ms)
+
+        layout.addRow("Art-Net Interface IP:", self.ip_edit)
+        layout.addRow("Art-Net Subnet Mask:", self.subnet_edit)
+        layout.addRow("Universe 0 Target IP:", self.target_edit)
+        layout.addRow("Stop Fade Duration:", self.panic_spin)
+        layout.addRow("Trigger GO Safety (Debounce):", self.debounce_spin)
+        layout.addRow("Cue Numbering:", self.auto_number_chk)
+        tabs.addTab(gen_w, "General & Art-Net")
+
+        # Tab 2: Compartmentalized Per-Cue-Type Defaults
+        def_scroll = QScrollArea()
+        def_scroll.setWidgetResizable(True)
+        def_w = QWidget()
+        def_l = QFormLayout(def_w)
+
+        self.def_follow = QComboBox()
+        self.def_follow.addItems(["none", "auto_continue", "auto_follow"])
+        self.def_follow.setCurrentText(show.settings.default_follow_mode)
+        self.def_light_fade = QSpinBox()
+        self.def_light_fade.setRange(0, 60000)
+        self.def_light_fade.setSuffix(" ms")
+        self.def_light_fade.setValue(show.settings.default_light_fade_ms)
+
+        def_l.addRow("Default Light Fade:", self.def_light_fade)
+        def_l.addRow("Fallback Follow Mode:", self.def_follow)
+
+        self.follow_by_type_combos: dict[str, QComboBox] = {}
+        for ctype in ("light", "chase", "group", "start", "stop", "load", "goto", "wait", "osc", "memo"):
+            cb = QComboBox()
+            cb.addItems(["none", "auto_continue", "auto_follow"])
+            cb.setCurrentText(show.settings.default_follow_by_type.get(ctype, show.settings.default_follow_mode))
+            self.follow_by_type_combos[ctype] = cb
+            def_l.addRow(f"{ctype.capitalize()} Follow:", cb)
+        def_scroll.setWidget(def_w)
+        tabs.addTab(def_scroll, "Per-Cue Defaults")
+
+        root_l.addWidget(tabs, 1)
+        btns = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Apply).clicked.connect(self._on_apply_clicked)
+        btns.accepted.connect(self._on_ok_clicked)
+        btns.rejected.connect(self.close)
+        root_l.addWidget(btns)
+
+    def _on_apply_clicked(self) -> None:
+        self.apply()
+        self.settings_applied.emit()
+
+    def _on_ok_clicked(self) -> None:
+        self.apply()
+        self.settings_applied.emit()
+        self.close()
+
+    def apply(self) -> None:
+        self._show.settings.artnet_interface_ip = self.ip_edit.text().strip() or "0.0.0.0"
+        self._show.settings.artnet_subnet_mask = self.subnet_edit.text().strip() or "255.255.255.0"
+        self._show.settings.artnet_targets["0"] = self.target_edit.text().strip() or "192.168.0.123"
+        self._show.settings.auto_number_cues = self.auto_number_chk.isChecked()
+        self._show.settings.panic_fade_ms = self.panic_spin.value()
+        self._show.settings.go_debounce_ms = self.debounce_spin.value()
+        self._show.settings.default_follow_mode = self.def_follow.currentText()
+        self._show.settings.default_light_fade_ms = self.def_light_fade.value()
+        for ctype, cb in self.follow_by_type_combos.items():
+            self._show.settings.default_follow_by_type[ctype] = cb.currentText()
+
+
+class _ColoredTabBar(QTabBar):
+    """QTabBar painting distinct, muted, zero-glare per-tab colors."""
+
+    def __init__(self, palette_map: dict[str, tuple[str, str]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._palette_map = palette_map
+        self.setExpanding(False)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        from PySide6.QtGui import QColor, QFont, QPainter, QPen
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        cur = self.currentIndex()
+        for i in range(self.count()):
+            rect = self.tabRect(i).adjusted(2, 2, -2, 0)
+            text = self.tabText(i)
+            bg_hex, accent_hex = self._palette_map.get(text, ("#2b313a", "#5f6b7a"))
+            bg = QColor(bg_hex)
+            accent = QColor(accent_hex)
+            selected = i == cur
+
+            if selected:
+                fill = bg
+                border = accent
+                txt_color = QColor("#f0f4fa")
+                bar_h = 3
+            else:
+                fill = bg.darker(155)
+                border = QColor("#2a3038")
+                txt_color = QColor("#b8c2cf")
+                bar_h = 2
+
+            painter.setPen(QPen(border, 1))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 5, 5)
+
+            # Top accent bar
+            accent_rect = rect.adjusted(1, 0, -1, -(rect.height() - bar_h))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(accent if selected else accent.darker(145))
+            painter.drawRect(accent_rect)
+
+            f = QFont(self.font())
+            f.setBold(selected)
+            painter.setFont(f)
+            painter.setPen(txt_color)
+            painter.drawText(rect.adjusted(4, 2, -4, 0), Qt.AlignCenter, text)
+        painter.end()
+
+
+class ShowCueMainWindow(QMainWindow):
+    """Main QCue LX lighting control window."""
+
+    _remote_layout_changed = Signal(object)
+
+    def __init__(
+        self,
+        show_path: str | Path | None = None,
+        safe_mode: bool = False,
+        start_artnet: bool = True,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("QCue LX — Lighting Control")
+        self.resize(1400, 800)
+
+        self._show_path: Path | None = Path(show_path) if show_path else None
+        self._safe_mode = safe_mode
+        self._editor_active = False
+
+        show = load_show(self._show_path) if (self._show_path and self._show_path.exists()) else create_default_show()
+
+        self.artnet = ArtNetEngine(enable_socket=not safe_mode)
+        self.artnet.configure_from_show(show)
+        self.osc_midi = OscMidiBridge()
+
+        if start_artnet and not safe_mode:
+            self.artnet.start()
+            self.osc_midi.start()
+
+        self.engine = CueEngine(show=show, artnet=self.artnet)
+        self.undo_stack = QUndoStack(self)
+        self._cue_snapshots: dict[str, dict[str, Any]] = {}
+        self._patch_snapshot: dict[str, Any] = {}
+        self._restoring_undo = False
+        self._actions_since_autosave = 0
+        self.AUTOSAVE_ACTION_INTERVAL = 20
+        self.undo_stack.indexChanged.connect(self._on_undo_index_changed)
+
+        self._build_ui()
+        self._setup_shortcuts()
+        self._bind_show_to_ui()
+        for combo in self.findChildren(QComboBox):
+            combo.activated.connect(lambda _i, c=combo: self._on_combo_activated(c))
+
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        self._lock_toast = QLabel(f"🔒 Show is Locked — Unlock [{mod}+L] to edit", self)
+        self._lock_toast.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._lock_toast.setStyleSheet(
+            "background-color: rgba(45, 32, 8, 235); color: #FFD166; border: 1px solid #E5A00D; "
+            "border-radius: 6px; padding: 6px 12px; font-weight: 700;"
+        )
+        self._lock_toast.adjustSize()
+        self._lock_toast.hide()
+        self._lock_toast_timer = QTimer(self)
+        self._lock_toast_timer.setSingleShot(True)
+        self._lock_toast_timer.timeout.connect(self._lock_toast.hide)
+
+        # 50Hz / 20ms deterministic engine tick
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(20)
+        self._tick_timer.timeout.connect(self._on_tick)
+        self._tick_timer.start()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_focus_changed)
+            app.installEventFilter(self)
+
+        self.engine.set_callbacks(
+            on_state_change=self._on_engine_state_change,
+            on_notice=self._show_notice,
+        )
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(6)
+
+        # --- Top Toolbar (Compact 2-row layout so window never stretches ultra-wide) ---
+        toolbar = QFrame()
+        toolbar.setObjectName("TopToolbar")
+        tb_outer = QVBoxLayout(toolbar)
+        tb_outer.setContentsMargins(8, 5, 8, 5)
+        tb_outer.setSpacing(4)
+        tb_row1 = QHBoxLayout()
+        tb_row1.setSpacing(6)
+        tb_row2 = QHBoxLayout()
+        tb_row2.setSpacing(6)
+
+        self.go_btn = QPushButton("GO\n[Space]")
+        self.go_btn.setObjectName("GoButton")
+        self.go_btn.setFixedSize(112, 62)
+        self.panic_btn = QPushButton("STOP\n[Esc]")
+        self.panic_btn.setObjectName("PanicButton")
+        self.panic_btn.setFixedSize(112, 62)
+        self.load_btn = QPushButton("Load [L]")
+        self.pause_btn = QPushButton("Pause [P]")
+        self.preview_btn = QPushButton("Preview [V]")
+        self.audition_btn = QPushButton("Audition")
+        self.audition_btn.setCheckable(True)
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        self.blackout_btn = QPushButton(f"Blackout [{mod}+B]")
+        self.blackout_btn.setCheckable(True)
+        self.lock_btn = QPushButton(f"Show Lock [{mod}+L]")
+        self.lock_btn.setCheckable(True)
+
+        self.add_cue_btn = QPushButton("+ Add Cue")
+        self.group_sel_btn = QPushButton("Group Sel")
+        self.group_sel_btn.setToolTip(f"Wrap selected cues into a QLab-style Timeline or Playlist Group ({mod}+G)")
+        grp_menu = QMenu(self)
+        act_grp_tl = grp_menu.addAction("Group Selected -> Timeline (Start All)")
+        act_grp_pl = grp_menu.addAction("Group Selected -> Playlist (Sequential)")
+        act_grp_ug = grp_menu.addAction("Ungroup Selected")
+        act_grp_tl.triggered.connect(lambda: self._group_selected_cues(GroupMode.TIMELINE.value))
+        act_grp_pl.triggered.connect(lambda: self._group_selected_cues(GroupMode.PLAYLIST.value))
+        act_grp_ug.triggered.connect(self._ungroup_selected)
+        self.group_sel_btn.setMenu(grp_menu)
+        self.auto_num_chk = make_toggle_button("Auto-#")
+        self.auto_num_chk.setToolTip("Automatically assign sequential cue numbers to added/dropped cues")
+        add_menu = QMenu(self)
+        for label, ctype in (
+            ("Light Cue", "light"),
+            ("Chase Cue", "chase"),
+            ("Group Cue", "group"),
+            ("Start Cue", "start"),
+            ("Load Cue", "load"),
+            ("Stop Cue", "stop"),
+            ("Goto Cue", "goto"),
+            ("Wait Cue", "wait"),
+            ("OSC Cue", "osc"),
+            ("Memo Cue", "memo"),
+        ):
+            act = add_menu.addAction(label)
+            act.triggered.connect(lambda _=False, t=ctype: self._add_cue(t))
+        self.add_cue_btn.setMenu(add_menu)
+
+        self.artnet_led = QLabel("● 40Hz Art-Net")
+        self.artnet_led.setToolTip("Cumulative 40Hz Art-Net DMX packets transmitted")
+        self.artnet_led.setStyleSheet("color: #50C878; font-weight: 700;")
+        self.spacebar_led = QLabel("SPACEBAR ARMED")
+        self.spacebar_led.setStyleSheet(
+            "background-color: #1E5631; color: #E6ECE8; padding: 3px 8px; border-radius: 3px; font-weight: 700;"
+        )
+
+        self.toggle_inspector_btn = QPushButton("▾ Inspector")
+        self.toggle_inspector_btn.setCheckable(True)
+        self.toggle_inspector_btn.setToolTip("Quick hide/show bottom inspector panel")
+        self.toggle_inspector_btn.toggled.connect(self._toggle_inspector_panel)
+        bar_h = self.toggle_inspector_btn.sizeHint().height()
+        self.spacebar_led.setFixedSize(165, bar_h)
+        self.spacebar_led.setAlignment(Qt.AlignCenter)
+        self.artnet_led.setFixedSize(180, bar_h)
+        self.artnet_led.setAlignment(Qt.AlignCenter)
+
+        tb_row1.setAlignment(Qt.AlignBottom)
+        for w in (
+            self.go_btn,
+            self.panic_btn,
+        ):
+            tb_row1.addWidget(w, 0, Qt.AlignVCenter)
+        for w in (
+            self.add_cue_btn,
+            self.group_sel_btn,
+            self.auto_num_chk,
+            self.load_btn,
+            self.pause_btn,
+            self.preview_btn,
+            self.audition_btn,
+            self.blackout_btn,
+            self.lock_btn,
+        ):
+            tb_row1.addWidget(w, 0, Qt.AlignBottom)
+        tb_row1.addStretch(1)
+        tb_row1.addWidget(self.toggle_inspector_btn, 0, Qt.AlignBottom)
+        tb_row1.addWidget(self.spacebar_led, 0, Qt.AlignBottom)
+        tb_row1.addWidget(self.artnet_led, 0, Qt.AlignBottom)
+
+        tb_outer.addLayout(tb_row1)
+        outer.addWidget(toolbar)
+
+        # --- Center: Cue Table + Collapsible Active/Running Cues Sidebar ---
+        v_split = QSplitter(Qt.Vertical)
+        h_split = QSplitter(Qt.Horizontal)
+
+        self.cue_model = CueTableModel(self.engine, self)
+        self.cue_model.cue_edited.connect(self._on_cue_field_edited)
+        self.cue_table = CueTableView(self.engine, self)
+        self.cue_table.setModel(self.cue_model)
+        self.cue_table.editor_active_changed.connect(self._on_editor_active_changed)
+        self.cue_table.move_cue_requested.connect(self._on_move_cue_requested)
+        self.cue_table.drop_into_group_requested.connect(self._on_drop_into_group)
+        self.cue_table.group_selected_requested.connect(self._group_selected_cues)
+        self.cue_table.ungroup_selected_requested.connect(self._ungroup_selected)
+        self.cue_table.remove_from_group_requested.connect(self._remove_selected_from_group)
+        self.cue_table.toggle_group_expanded_requested.connect(self._toggle_group_expanded)
+        self.cue_table.add_to_cards_requested.connect(self._add_selected_cues_to_cards)
+        self.cue_table.retarget_cue_requested.connect(self._on_retarget_cue)
+        self.cue_table.selectionModel().currentRowChanged.connect(self._on_table_row_changed)
+        self.cue_table.clicked.connect(self._on_table_clicked)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("ActiveSidebar")
+        sidebar.setMinimumWidth(240)
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(6, 6, 6, 6)
+        sb_header = QLabel("Active / Running Cues")
+        sb_header.setStyleSheet("font-weight: 700; color: #50C878;")
+        self.active_list = QListWidget()
+        sb_btns = QHBoxLayout()
+        self.sb_pause_btn = QPushButton("Pause / Resume All")
+        sb_btns.addWidget(self.sb_pause_btn)
+        sb_layout.addWidget(sb_header)
+        sb_layout.addWidget(self.active_list, 1)
+        sb_layout.addLayout(sb_btns)
+
+        h_split.addWidget(self.cue_table)
+        h_split.addWidget(sidebar)
+        h_split.setStretchFactor(0, 4)
+        h_split.setStretchFactor(1, 1)
+
+        # --- Bottom Tabbed Inspector ---
+        inspector_frame = QFrame()
+        inspector_frame.setObjectName("InspectorPanel")
+        insp_layout = QVBoxLayout(inspector_frame)
+        insp_layout.setContentsMargins(4, 4, 4, 4)
+        self.inspector_tabs = QTabWidget()
+        tab_colors = {
+            "Basics": ("#3b4d63", "#6f96c4"),    # Slate blue-grey
+            "Lighting": ("#544021", "#c99b4a"),  # Muted amber
+            "Groups": ("#374a2c", "#76a35b"),    # Muted sage
+            "OSC": ("#54332a", "#bf715c"),       # Muted terracotta
+            "Cards": ("#4d3145", "#b06c9b"),     # Muted dusty rose
+        }
+        self.inspector_tabs.setTabBar(_ColoredTabBar(tab_colors, self.inspector_tabs))
+        self.inspector_tabs.setElideMode(Qt.ElideNone)
+        self.inspector_tabs.tabBar().setExpanding(False)
+
+        self.basics_tab = self._build_basics_tab()
+        self.light_inspector = LightInspectorWidget(self.artnet, self)
+        self.group_inspector = GroupInspectorWidget(self)
+        self.cards_inspector = CardsInspectorWidget(
+            on_trigger_cue=self._trigger_card_cue, parent=self
+        )
+        self.osc_inspector = self._build_osc_tab()
+
+        self.inspector_tabs.addTab(self.light_inspector, "Lighting")
+        self.inspector_tabs.addTab(self.basics_tab, "Basics")
+        self.inspector_tabs.addTab(self.group_inspector, "Groups")
+        self.inspector_tabs.addTab(self.osc_inspector, "OSC")
+        self.inspector_tabs.addTab(self.cards_inspector, "Cards")
+
+        insp_layout.addWidget(self.inspector_tabs)
+
+        v_split.addWidget(h_split)
+        self._inspector_frame = inspector_frame
+        v_split.addWidget(inspector_frame)
+        v_split.setStretchFactor(0, 3)
+        v_split.setStretchFactor(1, 2)
+        outer.addWidget(v_split, 1)
+
+        # Menu bar
+        file_menu = self.menuBar().addMenu("&File")
+        mgr_act = QAction("Saved Shows Manager...", self)
+        mgr_act.triggered.connect(self._open_saved_shows_manager)
+        open_act = QAction("Open Show...", self)
+        open_act.triggered.connect(self._open_show_dialog)
+        save_act = QAction("Save Show", self)
+        save_act.triggered.connect(self.save_current_show)
+        save_as_act = QAction("Save Show As...", self)
+        save_as_act.triggered.connect(self._save_show_as_dialog)
+        settings_act = QAction("Show Settings...", self)
+        settings_act.triggered.connect(self._open_settings_dialog)
+        file_menu.addActions([mgr_act, open_act, save_act, save_as_act, settings_act])
+
+        # Wire toolbar actions
+        self.go_btn.clicked.connect(self._trigger_go)
+        self.panic_btn.clicked.connect(self.engine.panic)
+        self.load_btn.clicked.connect(self._load_selected)
+        self.pause_btn.clicked.connect(self._pause_selected)
+        self.preview_btn.clicked.connect(self._preview_selected)
+        self.audition_btn.toggled.connect(self.engine.set_audition_mode)
+        self.blackout_btn.clicked.connect(self._toggle_blackout)
+        self.lock_btn.toggled.connect(self._set_show_locked)
+        self.auto_num_chk.toggled.connect(self._set_auto_number)
+        self.sb_pause_btn.clicked.connect(self._pause_sidebar_all)
+        self.light_inspector.show_modified.connect(self._on_light_show_modified)
+        self.light_inspector.record_cue_requested.connect(self._on_record_light_cue)
+        self.light_inspector.update_cue_requested.connect(self._on_update_light_cue)
+        self.light_inspector.record_chase_requested.connect(self._on_record_chase_cue)
+        self.light_inspector.update_chase_requested.connect(self._on_update_chase_cue)
+        def _on_cues_changed(*_a) -> None:
+            self.light_inspector.refresh_chase_targets()
+            self.cards_inspector.refresh_cards()
+            self._schedule_preflight()
+
+        self.cue_model.rowsInserted.connect(_on_cues_changed)
+        self.cue_model.rowsRemoved.connect(_on_cues_changed)
+        self.cue_model.modelReset.connect(_on_cues_changed)
+        self.cue_model.dataChanged.connect(_on_cues_changed)
+        self.group_inspector.group_modified.connect(self._on_group_modified)
+        self.group_inspector.ungroup_requested.connect(self._ungroup_group_id)
+        self.cards_inspector.modified.connect(self._on_cards_modified)
+        self.cards_inspector.missing_cue_clicked.connect(
+            lambda num: self.statusBar().showMessage(f"Broken card: cue '{num}' not found", 3500)
+        )
+
+        self._preflight_timer = QTimer(self)
+        self._preflight_timer.setSingleShot(True)
+        self._preflight_timer.setInterval(150)
+        self._preflight_timer.timeout.connect(self._run_passive_preflight)
+        self.preflight_status_btn = QPushButton("✓ All Systems OK")
+        self.preflight_status_btn.setCursor(Qt.PointingHandCursor)
+        self.preflight_status_btn.setToolTip("Click for full pre-show preflight report")
+        self.preflight_status_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #7fb896; border: none; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { text-decoration: underline; }"
+        )
+        self.preflight_status_btn.clicked.connect(self._open_preflight_dialog)
+
+        default_port = int(getattr(self.engine.show.settings, "web_remote_port", 7774) or 7774)
+        self.web_remote = WebRemoteServer(self.engine, port=default_port)
+        _saved_layout = None
+        try:
+            _raw_layout = QSettings("QCue", "QCueLX").value("web_remote/layout", None)
+            if isinstance(_raw_layout, str) and _raw_layout.strip():
+                _saved_layout = json.loads(_raw_layout)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            _saved_layout = None
+        self._remote_layout_changed.connect(self._on_remote_layout_changed)
+        self.web_remote.set_layout_callbacks(
+            initial_layout=_saved_layout,
+            on_layout_changed=self._remote_layout_changed.emit,
+        )
+        self.web_remote_url_label = QLabel()
+        self.web_remote_url_label.setTextFormat(Qt.RichText)
+        self.web_remote_url_label.setOpenExternalLinks(False)
+        self.web_remote_url_label.setCursor(Qt.PointingHandCursor)
+        self.web_remote_url_label.setToolTip("Click the address to copy it to the clipboard")
+        self.web_remote_url_label.setStyleSheet("color: #9aa0a6; font-size: 11px; padding-right: 4px;")
+        self.web_remote_url_label.linkActivated.connect(self._copy_web_remote_url)
+        self.web_remote_port_spin = QSpinBox()
+        self.web_remote_port_spin.setRange(1024, 65535)
+        self.web_remote_port_spin.setValue(default_port)
+        self.web_remote_port_spin.setFixedWidth(68)
+        self.web_remote_port_spin.setToolTip("Web Remote HTTP port (changes apply immediately)")
+        self.web_remote_port_spin.valueChanged.connect(self._on_web_remote_port_changed)
+        self.statusBar().addPermanentWidget(self.preflight_status_btn)
+        self.statusBar().addPermanentWidget(self.web_remote_url_label)
+        self.statusBar().addPermanentWidget(self.web_remote_port_spin)
+        self._restart_web_remote(default_port)
+        self._run_passive_preflight()
+        self.statusBar().showMessage("QCue LX ready")
+
+    def _build_osc_tab(self) -> QWidget:
+        w = QWidget()
+        outer_l = QVBoxLayout(w)
+        outer_l.setContentsMargins(12, 12, 12, 12)
+        outer_l.setSpacing(0)
+
+        card_row = QHBoxLayout()
+        card_row.setSpacing(14)
+        card_style = (
+            "QFrame#oscCard {"
+            "  background-color: #1c1e21;"
+            "  border: 1px solid #35383d;"
+            "  border-radius: 8px;"
+            "}"
+            "QLabel#oscCardTitle {"
+            "  color: #f1f3f4;"
+            "  font-weight: 700;"
+            "  font-size: 14px;"
+            "  border: none;"
+            "  border-bottom: 1px solid #2f3237;"
+            "  padding-bottom: 6px;"
+            "  background: transparent;"
+            "}"
+            "QLabel#oscFieldLabel {"
+            "  color: #b0b7c0;"
+            "  font-size: 13px;"
+            "  font-weight: 500;"
+            "  border: none;"
+            "  background: transparent;"
+            "}"
+            "QLineEdit, QComboBox, QSpinBox {"
+            "  background-color: #121417;"
+            "  border: 1px solid #3a3e44;"
+            "  border-radius: 5px;"
+            "  color: #f1f3f4;"
+            "  font-size: 13px;"
+            "  padding: 5px 10px;"
+            "  min-height: 22px;"
+            "}"
+            "QLineEdit:focus, QComboBox:focus, QSpinBox:focus {"
+            "  border: 1px solid #bf715c;"
+            "}"
+            "QListWidget {"
+            "  background-color: #121417;"
+            "  border: 1px solid #3a3e44;"
+            "  border-radius: 6px;"
+            "  color: #e8eaed;"
+            "  font-size: 13px;"
+            "  padding: 4px;"
+            "  outline: none;"
+            "}"
+            "QListWidget::item {"
+            "  padding: 7px 10px;"
+            "  border-radius: 4px;"
+            "}"
+            "QListWidget::item:selected {"
+            "  background-color: #54332a;"
+            "  color: #ffffff;"
+            "}"
+            "QListWidget::item:hover:!selected {"
+            "  background-color: #26292e;"
+            "}"
+            "QPushButton {"
+            "  background-color: #2a2d32;"
+            "  border: 1px solid #3f434a;"
+            "  border-radius: 5px;"
+            "  color: #e8eaed;"
+            "  font-size: 13px;"
+            "  font-weight: 600;"
+            "  padding: 6px 12px;"
+            "  min-height: 22px;"
+            "}"
+            "QPushButton:hover:enabled {"
+            "  background-color: #353940;"
+            "  border-color: #555a63;"
+            "}"
+            "QPushButton:disabled {"
+            "  color: #636870;"
+            "  background-color: #1f2125;"
+            "  border-color: #2d3035;"
+            "}"
+            "QPushButton#oscPrimaryBtn {"
+            "  background-color: #6d3d30;"
+            "  border-color: #bf715c;"
+            "  color: #ffffff;"
+            "}"
+            "QPushButton#oscPrimaryBtn:hover:enabled {"
+            "  background-color: #844a3a;"
+            "}"
+            "QPushButton#oscDangerBtn:hover:enabled {"
+            "  background-color: #5a2626;"
+            "  border-color: #c75b5b;"
+            "  color: #ffffff;"
+            "}"
+        )
+
+        def _lbl(text: str) -> QLabel:
+            lb = QLabel(text)
+            lb.setObjectName("oscFieldLabel")
+            return lb
+
+        # Card 1: Per-cue OSC settings (40% width, full matching height)
+        self._osc_profiles: list[dict[str, Any]] = self._load_osc_profiles()
+        self._osc_profile_by_id: dict[str, dict[str, Any]] = {
+            str(p["id"]): p for p in self._osc_profiles if isinstance(p, dict) and p.get("id")
+        }
+        cue_box = QFrame()
+        cue_box.setObjectName("oscCard")
+        cue_box.setStyleSheet(card_style)
+        cue_box.setMinimumHeight(250)
+        cue_box.setMaximumHeight(380)
+        cue_outer = QVBoxLayout(cue_box)
+        cue_outer.setContentsMargins(16, 14, 16, 16)
+        cue_outer.setSpacing(12)
+        cue_title = QLabel("OSC Cue")
+        cue_title.setObjectName("oscCardTitle")
+        cue_outer.addWidget(cue_title)
+
+        layout = QFormLayout()
+        layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(10)
+        self._syncing_osc = False
+        self.o_patch_combo = QComboBox()
+        self.o_template_combo = QComboBox()
+        self.o_template_combo.setToolTip("Pick a common command template for the selected patch's console")
+        self.o_addr_edit = QLineEdit("/cue/1/go")
+        self.o_args_edit = QLineEdit()
+        self.o_args_edit.setPlaceholderText('Optional args, e.g. 1, 0.5, "hello"')
+        self.o_arg_preset_combo = QComboBox()
+        self.o_arg_preset_combo.setToolTip("Quick value presets for the selected command")
+        self.o_arg_preset_combo.setVisible(False)
+        self.o_arg_preset_combo.activated.connect(self._on_o_arg_preset_picked)
+        args_row = QHBoxLayout()
+        args_row.setContentsMargins(0, 0, 0, 0)
+        args_row.setSpacing(6)
+        args_row.addWidget(self.o_args_edit, 1)
+        args_row.addWidget(self.o_arg_preset_combo, 1)
+
+        self._o_slider_mode: str = ""
+        self.o_arg_slider_row = QWidget()
+        self.o_arg_slider_row.setStyleSheet("background: transparent; border: none;")
+        sl_l = QHBoxLayout(self.o_arg_slider_row)
+        sl_l.setContentsMargins(0, 0, 0, 0)
+        sl_l.setSpacing(8)
+        self.o_arg_slider = QSlider(Qt.Horizontal)
+        self.o_arg_slider.setToolTip("Drag to convert dB / % directly into the console's OSC argument value")
+        self.o_arg_slider_lbl = QLabel("0 dB → 0.75")
+        self.o_arg_slider_lbl.setObjectName("oscFieldLabel")
+        self.o_arg_slider_lbl.setMinimumWidth(96)
+        self.o_arg_slider.valueChanged.connect(self._on_o_arg_slider_changed)
+        self.o_arg_slider.sliderReleased.connect(self._on_o_arg_slider_released)
+        sl_l.addWidget(self.o_arg_slider, 1)
+        sl_l.addWidget(self.o_arg_slider_lbl)
+        self.o_arg_slider_row.setVisible(False)
+
+        self.o_tpl_hint = QLabel("")
+        self.o_tpl_hint.setWordWrap(True)
+        self.o_tpl_hint.setStyleSheet("color: #9aa0a6; font-size: 13px; border: none; background: transparent;")
+        self.o_tpl_hint.setVisible(False)
+
+        layout.addRow(_lbl("OSC Patch:"), self.o_patch_combo)
+        layout.addRow(_lbl("Template:"), self.o_template_combo)
+        layout.addRow(_lbl("OSC Address:"), self.o_addr_edit)
+        layout.addRow(_lbl("Arguments:"), args_row)
+        layout.addRow("", self.o_arg_slider_row)
+        layout.addRow("", self.o_tpl_hint)
+        self.o_patch_combo.currentTextChanged.connect(self._on_o_patch_changed)
+        self.o_template_combo.activated.connect(self._on_o_template_picked)
+        self.o_addr_edit.editingFinished.connect(self._apply_osc_inspector)
+        self.o_args_edit.editingFinished.connect(self._apply_osc_inspector)
+        cue_outer.addLayout(layout)
+        cue_outer.addStretch(1)
+        self.osc_record_cue_btn = QPushButton("● Record New Cue")
+        self.osc_record_cue_btn.setToolTip("Create a new OSC cue in the cue list using the current patch, address, and arguments")
+        self.osc_record_cue_btn.setStyleSheet(
+            "QPushButton { background-color: #B91C1C; color: #FFFFFF; border: 1px solid #FF3B30; "
+            "border-radius: 5px; padding: 6px 12px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #DC2626; border-color: #FF6961; }"
+            "QPushButton:pressed { background-color: #991B1B; }"
+        )
+        self.osc_record_cue_btn.clicked.connect(self._record_osc_cue)
+        cue_outer.addWidget(self.osc_record_cue_btn)
+        card_row.addWidget(cue_box, 2)
+
+        # Card 2: Show-wide OSC destination patches (60% width, full matching height)
+        patches_box = QFrame()
+        patches_box.setObjectName("oscCard")
+        patches_box.setStyleSheet(card_style)
+        patches_box.setMinimumHeight(250)
+        patches_box.setMaximumHeight(380)
+        patches_outer = QVBoxLayout(patches_box)
+        patches_outer.setContentsMargins(16, 14, 16, 16)
+        patches_outer.setSpacing(12)
+        patches_title = QLabel("OSC Patches")
+        patches_title.setObjectName("oscCardTitle")
+        patches_outer.addWidget(patches_title)
+
+        osc_l = QHBoxLayout()
+        osc_l.setSpacing(16)
+
+        self.osc_patch_list = QListWidget()
+        self.osc_patch_list.setMinimumWidth(220)
+        self.osc_patch_list.currentItemChanged.connect(self._on_osc_patch_selected)
+        osc_l.addWidget(self.osc_patch_list, 5)
+
+        editor_col = QVBoxLayout()
+        editor_col.setSpacing(12)
+        osc_form = QFormLayout()
+        osc_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        osc_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        osc_form.setHorizontalSpacing(12)
+        osc_form.setVerticalSpacing(10)
+        self.osc_p_preset_combo = QComboBox()
+        self.osc_p_preset_combo.addItem("Select console preset…", "")
+        last_cat = None
+        for prof in self._osc_profiles:
+            cat = str(prof.get("category") or "Other")
+            if cat != last_cat:
+                self.osc_p_preset_combo.addItem(f"— {cat} —", "__header__")
+                hdr_idx = self.osc_p_preset_combo.count() - 1
+                item = self.osc_p_preset_combo.model().item(hdr_idx)
+                if item is not None:
+                    item.setEnabled(False)
+                last_cat = cat
+            self.osc_p_preset_combo.addItem(
+                f"{prof['name']} ({prof.get('default_port', 8000)})",
+                str(prof["id"]),
+            )
+        self.osc_p_preset_combo.activated.connect(self._on_osc_preset_selected)
+        self.osc_p_name = QLineEdit("Main")
+        self.osc_p_name.setPlaceholderText("Enter patch name…")
+        self.osc_p_host = QLineEdit("127.0.0.1")
+        self.osc_p_port = QSpinBox()
+        self.osc_p_port.setRange(1, 65535)
+        self.osc_p_port.setValue(53000)
+        osc_form.addRow(_lbl("Console:"), self.osc_p_preset_combo)
+        osc_form.addRow(_lbl("Patch Name:"), self.osc_p_name)
+        osc_form.addRow(_lbl("Host IP:"), self.osc_p_host)
+        osc_form.addRow(_lbl("UDP Port:"), self.osc_p_port)
+        editor_col.addLayout(osc_form)
+        editor_col.addStretch(1)
+
+        osc_btns = QHBoxLayout()
+        osc_btns.setSpacing(8)
+        self.osc_new_btn = QPushButton("New Patch")
+        self.osc_new_btn.setToolTip("Clear fields to create a new OSC destination patch")
+        self.osc_save_btn = QPushButton("Add Patch")
+        self.osc_save_btn.setObjectName("oscPrimaryBtn")
+        self.osc_rem_btn = QPushButton("Remove")
+        self.osc_rem_btn.setObjectName("oscDangerBtn")
+        self.osc_new_btn.clicked.connect(self._start_new_osc_patch)
+        self.osc_save_btn.clicked.connect(self._add_osc_patch)
+        self.osc_rem_btn.clicked.connect(self._remove_osc_patch)
+        self.osc_p_name.textChanged.connect(self._update_osc_patch_buttons)
+        osc_btns.addWidget(self.osc_new_btn, 1)
+        osc_btns.addWidget(self.osc_save_btn, 1)
+        osc_btns.addWidget(self.osc_rem_btn, 1)
+        editor_col.addLayout(osc_btns)
+        osc_l.addLayout(editor_col, 4)
+        patches_outer.addLayout(osc_l, 1)
+
+        for fw in (self.o_addr_edit, self.o_args_edit, self.osc_p_name, self.osc_p_host, self.osc_p_port, self.osc_p_port.lineEdit()):
+            fw.installEventFilter(self)
+
+        card_row.addWidget(patches_box, 3)
+        outer_l.addLayout(card_row, 1)
+        outer_l.addStretch(0)
+        self._refresh_osc_patch_list()
+        return w
+
+    @staticmethod
+    def _load_osc_profiles() -> list[dict[str, Any]]:
+        path = Path(__file__).resolve().parent.parent / "core" / "osc_profiles.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            profiles = data.get("profiles") or []
+            return [p for p in profiles if isinstance(p, dict) and p.get("id")]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _on_osc_preset_selected(self, idx: int) -> None:
+        pid = str(self.osc_p_preset_combo.itemData(idx) or "")
+        if not pid or pid == "__header__":
+            return
+        prof = self._osc_profile_by_id.get(pid)
+        if not prof:
+            return
+        self.osc_p_preset_combo.setToolTip(str(prof.get("note") or ""))
+        self.osc_p_port.setValue(int(prof.get("default_port", 8000)))
+        if not self.osc_p_name.text().strip() or self.osc_patch_list.currentItem() is None:
+            self.osc_p_name.setText(str(prof.get("name") or "Patch"))
+        self._update_osc_patch_buttons()
+
+    def _refresh_osc_templates(self) -> None:
+        if not hasattr(self, "o_template_combo"):
+            return
+        patch_name = self.o_patch_combo.currentText()
+        cfg = (self.engine.show.settings.osc_patches or {}).get(patch_name) or {}
+        pid = str(cfg.get("profile_id") or "")
+        prof = self._osc_profile_by_id.get(pid)
+        self.o_template_combo.blockSignals(True)
+        self.o_template_combo.clear()
+        if prof:
+            self.o_template_combo.addItem(f"{prof['name']} templates…", None)
+            self.o_template_combo.setToolTip(str(prof.get("note") or ""))
+            for tpl in prof.get("templates") or []:
+                self.o_template_combo.addItem(str(tpl.get("label") or tpl.get("address")), tpl)
+        else:
+            self.o_template_combo.addItem("Select a Console in OSC Patches…", None)
+            self.o_template_combo.setToolTip("Pick a Console preset in OSC Patches to see commands for that console")
+            generic = self._osc_profile_by_id.get("generic")
+            if generic:
+                for tpl in generic.get("templates") or []:
+                    self.o_template_combo.addItem(str(tpl.get("label") or tpl.get("address")), tpl)
+        self.o_template_combo.blockSignals(False)
+
+    def _sync_osc_template_from_address(self) -> None:
+        if not hasattr(self, "o_template_combo"):
+            return
+        import re
+        addr = self.o_addr_edit.text().strip()
+        best_idx = 0
+        best_tpl = None
+        # 1. Exact match
+        for i in range(self.o_template_combo.count()):
+            tpl = self.o_template_combo.itemData(i)
+            if isinstance(tpl, dict) and str(tpl.get("address") or "").strip() == addr:
+                best_idx, best_tpl = i, tpl
+                break
+        # 2. Numeric-wildcard match (e.g. /ch/05/mix/fader matches /ch/01/mix/fader)
+        if best_tpl is None and addr:
+            for i in range(self.o_template_combo.count()):
+                tpl = self.o_template_combo.itemData(i)
+                if not isinstance(tpl, dict):
+                    continue
+                t_addr = str(tpl.get("address") or "").strip()
+                if not t_addr or not re.search(r"\d+", t_addr):
+                    continue
+                pattern = "^" + re.sub(r"\d+", r"\\d+", re.escape(t_addr)) + "$"
+                if re.match(pattern, addr):
+                    best_idx, best_tpl = i, tpl
+                    break
+        self.o_template_combo.blockSignals(True)
+        self.o_template_combo.setCurrentIndex(best_idx)
+        self.o_template_combo.blockSignals(False)
+        if isinstance(best_tpl, dict):
+            tip = str(best_tpl.get("tip") or "").strip()
+            self.o_tpl_hint.setText(tip)
+            self.o_tpl_hint.setVisible(bool(tip))
+            self.o_addr_edit.setToolTip(tip)
+            self.o_args_edit.setToolTip(tip)
+            self._populate_arg_presets(best_tpl.get("arg_presets"))
+            self._configure_arg_slider(str(best_tpl.get("arg_slider") or ""))
+        else:
+            self.o_tpl_hint.setVisible(False)
+            self.o_addr_edit.setToolTip("")
+            self.o_args_edit.setToolTip("")
+            self._populate_arg_presets(None)
+            self._configure_arg_slider("")
+
+    def _on_o_patch_changed(self, _text: str) -> None:
+        self._refresh_osc_templates()
+        self._sync_osc_template_from_address()
+        self._apply_osc_inspector()
+
+    def _record_osc_cue(self) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        patch = self.o_patch_combo.currentText() or "Main"
+        addr = self.o_addr_edit.text().strip() or "/"
+        args = self.o_args_edit.text().strip()
+        tpl = self.o_template_combo.currentData()
+        tpl_label = str(tpl.get("label") or "").strip() if isinstance(tpl, dict) else ""
+        self._add_cue("osc")
+        new_cue = self._selected_cue()
+        if isinstance(new_cue, OscCue):
+            new_cue.osc_patch = patch
+            new_cue.osc_address = addr
+            new_cue.osc_args = args
+            if tpl_label:
+                new_cue.name = self.engine.show.unique_cue_name(tpl_label)
+            self.cue_model.refresh_cue(new_cue.id)
+            self._sync_inspector_to_cue(new_cue)
+
+    def _on_o_template_picked(self, idx: int) -> None:
+        tpl = self.o_template_combo.itemData(idx)
+        if not isinstance(tpl, dict):
+            self.o_arg_preset_combo.setVisible(False)
+            self._configure_arg_slider("")
+            self.o_tpl_hint.setVisible(False)
+            return
+        self.o_addr_edit.setText(str(tpl.get("address") or "/"))
+        self.o_args_edit.setText(str(tpl.get("args") or ""))
+        tip = str(tpl.get("tip") or "").strip()
+        self.o_tpl_hint.setText(tip)
+        self.o_tpl_hint.setVisible(bool(tip))
+        self.o_addr_edit.setToolTip(tip)
+        self.o_args_edit.setToolTip(tip)
+        self._populate_arg_presets(tpl.get("arg_presets"))
+        self._configure_arg_slider(str(tpl.get("arg_slider") or ""))
+        self._apply_osc_inspector()
+
+    @staticmethod
+    def _x32_db_to_float(db: float) -> float:
+        """Official Behringer X32 / M32 piecewise fader curve: dB [-90..+10] -> [0.0..1.0]."""
+        if db <= -90.0:
+            return 0.0
+        if db >= 10.0:
+            return 1.0
+        if db >= -10.0:
+            return (db + 30.0) / 40.0
+        if db >= -30.0:
+            return (db + 50.0) / 80.0
+        if db >= -60.0:
+            return (db + 70.0) / 160.0
+        return (db + 90.0) / 480.0
+
+    @staticmethod
+    def _x32_float_to_db(val: float) -> float:
+        f = max(0.0, min(1.0, float(val)))
+        if f >= 0.5:
+            return f * 40.0 - 30.0
+        if f >= 0.25:
+            return f * 80.0 - 50.0
+        if f >= 0.0625:
+            return f * 160.0 - 70.0
+        return f * 480.0 - 90.0
+
+    def _configure_arg_slider(self, mode: str) -> None:
+        if not hasattr(self, "o_arg_slider_row"):
+            return
+        self._o_slider_mode = mode
+        if not mode:
+            self.o_arg_slider_row.setVisible(False)
+            return
+        try:
+            cur_val = float(self.o_args_edit.text().strip() or "0")
+        except ValueError:
+            cur_val = 0.75 if mode == "x32_fader" else 0.0
+        self.o_arg_slider.blockSignals(True)
+        if mode == "x32_fader":
+            self.o_arg_slider.setRange(-90, 10)
+            self.o_arg_slider.setValue(int(round(self._x32_float_to_db(cur_val))))
+        elif mode == "db":
+            self.o_arg_slider.setRange(-90, 10)
+            self.o_arg_slider.setValue(int(round(max(-90.0, min(10.0, cur_val)))))
+        elif mode == "unit":
+            self.o_arg_slider.setRange(0, 100)
+            self.o_arg_slider.setValue(int(round(max(0.0, min(1.0, cur_val)) * 100)))
+        elif mode == "pct100":
+            self.o_arg_slider.setRange(0, 100)
+            self.o_arg_slider.setValue(int(round(max(0.0, min(100.0, cur_val)))))
+        else:
+            self.o_arg_slider.blockSignals(False)
+            self.o_arg_slider_row.setVisible(False)
+            return
+        self.o_arg_slider.blockSignals(False)
+        self.o_arg_slider_row.setVisible(True)
+        self._update_o_arg_slider_label(self.o_arg_slider.value())
+
+    def _update_o_arg_slider_label(self, raw: int) -> str:
+        mode = self._o_slider_mode
+        if mode == "x32_fader":
+            out = self._x32_db_to_float(float(raw))
+            out_str = f"{out:.4f}".rstrip("0").rstrip(".") or "0"
+            db_str = "-∞" if raw <= -90 else f"{raw:+d} dB"
+            self.o_arg_slider_lbl.setText(f"{db_str} → {out_str}")
+            return out_str
+        if mode == "db":
+            out_str = "-144.0" if raw <= -90 else f"{float(raw):.1f}"
+            db_str = "-∞" if raw <= -90 else f"{raw:+d} dB"
+            self.o_arg_slider_lbl.setText(f"{db_str} → {out_str}")
+            return out_str
+        if mode == "unit":
+            out_str = f"{raw / 100.0:.2f}"
+            self.o_arg_slider_lbl.setText(f"{raw}% → {out_str}")
+            return out_str
+        if mode == "pct100":
+            out_str = str(raw)
+            self.o_arg_slider_lbl.setText(f"{raw}% → {out_str}")
+            return out_str
+        return ""
+
+    def _on_o_arg_slider_changed(self, raw: int) -> None:
+        out_str = self._update_o_arg_slider_label(raw)
+        if not out_str:
+            return
+        self.o_args_edit.setText(out_str)
+        if self.o_arg_slider.isSliderDown():
+            # Live preview on the cue while dragging; push a single undo step on release
+            cue = self._selected_cue()
+            if isinstance(cue, OscCue) and not self.engine.show.settings.show_locked:
+                cue.osc_args = out_str
+                self.cue_model.refresh_cue(cue.id)
+            return
+        self._apply_osc_inspector()
+
+    def _on_o_arg_slider_released(self) -> None:
+        self._apply_osc_inspector()
+
+    def _populate_arg_presets(self, presets: Any) -> None:
+        if not hasattr(self, "o_arg_preset_combo"):
+            return
+        self.o_arg_preset_combo.blockSignals(True)
+        self.o_arg_preset_combo.clear()
+        if isinstance(presets, list) and presets:
+            self.o_arg_preset_combo.addItem("Preset value…", None)
+            for pair in presets:
+                if isinstance(pair, list) and len(pair) == 2:
+                    self.o_arg_preset_combo.addItem(str(pair[0]), str(pair[1]))
+            self.o_arg_preset_combo.setVisible(True)
+        else:
+            self.o_arg_preset_combo.setVisible(False)
+        self.o_arg_preset_combo.blockSignals(False)
+
+    def _on_o_arg_preset_picked(self, idx: int) -> None:
+        val = self.o_arg_preset_combo.itemData(idx)
+        if val is None:
+            return
+        self.o_args_edit.setText(str(val))
+        self._apply_osc_inspector()
+
+    def _update_osc_patch_buttons(self) -> None:
+        patches = self.engine.show.settings.osc_patches or {}
+        name = self.osc_p_name.text().strip()
+        if hasattr(self, "osc_save_btn"):
+            self.osc_save_btn.setText("Update Patch" if name and name in patches else "Add Patch")
+        if hasattr(self, "osc_rem_btn"):
+            self.osc_rem_btn.setEnabled(self.osc_patch_list.currentItem() is not None)
+
+    def _start_new_osc_patch(self) -> None:
+        self.osc_patch_list.clearSelection()
+        self.osc_patch_list.setCurrentRow(-1)
+        self.osc_p_preset_combo.setCurrentIndex(0)
+        self.osc_p_preset_combo.setToolTip("")
+        self.osc_p_name.clear()
+        self.osc_p_host.setText("127.0.0.1")
+        self.osc_p_port.setValue(53000)
+        self.osc_p_name.setFocus()
+        self._update_osc_patch_buttons()
+
+    def _on_osc_patch_selected(self, item: QListWidgetItem | None, _prev=None) -> None:
+        if item is None:
+            self._update_osc_patch_buttons()
+            return
+        name = item.data(Qt.UserRole)
+        cfg = (self.engine.show.settings.osc_patches or {}).get(name)
+        if cfg is not None:
+            self.osc_p_name.setText(str(name))
+            self.osc_p_host.setText(str(cfg.get("host", "127.0.0.1")))
+            self.osc_p_port.setValue(int(cfg.get("port", 53000)))
+            pid = str(cfg.get("profile_id") or "")
+            p_idx = self.osc_p_preset_combo.findData(pid) if pid else 0
+            self.osc_p_preset_combo.setCurrentIndex(max(0, p_idx))
+            prof = self._osc_profile_by_id.get(pid)
+            self.osc_p_preset_combo.setToolTip(str(prof.get("note") or "") if prof else "")
+        self._update_osc_patch_buttons()
+
+    def _refresh_osc_patch_list(self) -> None:
+        cur_sel = None
+        if self.osc_patch_list.currentItem() is not None:
+            cur_sel = self.osc_patch_list.currentItem().data(Qt.UserRole)
+        self.osc_patch_list.clear()
+        patches = self.engine.show.settings.osc_patches or {}
+        sel_row = -1
+        for idx, (name, cfg) in enumerate(patches.items()):
+            item = QListWidgetItem(f"{name}  →  {cfg.get('host', '127.0.0.1')}:{cfg.get('port', 53000)}")
+            item.setData(Qt.UserRole, name)
+            self.osc_patch_list.addItem(item)
+            if name == cur_sel:
+                sel_row = idx
+        if sel_row >= 0:
+            self.osc_patch_list.blockSignals(True)
+            self.osc_patch_list.setCurrentRow(sel_row)
+            self.osc_patch_list.blockSignals(False)
+        prev_sync = getattr(self, "_syncing_osc", False)
+        self._syncing_osc = True
+        try:
+            cur = self.o_patch_combo.currentText()
+            names = list((patches or {"Main": {}}).keys())
+            self.o_patch_combo.clear()
+            self.o_patch_combo.addItems(names)
+            if cur in names:
+                self.o_patch_combo.setCurrentText(cur)
+        finally:
+            self._syncing_osc = prev_sync
+        self._refresh_osc_templates()
+        self._update_osc_patch_buttons()
+
+    def _add_osc_patch(self) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        name = self.osc_p_name.text().strip() or "Patch"
+        if self.engine.show.settings.osc_patches is None:
+            self.engine.show.settings.osc_patches = {}
+        pid = str(self.osc_p_preset_combo.currentData() or "")
+        entry: dict[str, Any] = {
+            "host": self.osc_p_host.text().strip() or "127.0.0.1",
+            "port": self.osc_p_port.value(),
+        }
+        if pid and pid != "__header__":
+            entry["profile_id"] = pid
+        self.engine.show.settings.osc_patches[name] = entry
+        self._refresh_osc_patch_list()
+        self._schedule_preflight()
+
+    def _remove_osc_patch(self) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        item = self.osc_patch_list.currentItem()
+        if item is not None:
+            name = item.data(Qt.UserRole)
+            (self.engine.show.settings.osc_patches or {}).pop(name, None)
+            self._refresh_osc_patch_list()
+            self._schedule_preflight()
+
+    def _apply_osc_inspector(self) -> None:
+        if getattr(self, "_syncing_osc", False):
+            return
+        cue = self._selected_cue()
+        if not isinstance(cue, OscCue):
+            return
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            self._sync_inspector_to_cue(cue)
+            return
+        self._syncing_osc = True
+        try:
+            if cue.id not in self._cue_snapshots:
+                self._cue_snapshots[cue.id] = copy.deepcopy(cue)
+            cue.osc_patch = self.o_patch_combo.currentText() or "Main"
+            cue.osc_address = self.o_addr_edit.text().strip() or "/"
+            cue.osc_args = self.o_args_edit.text().strip()
+            self.cue_model.refresh_cue(cue.id)
+            self._commit_cue_inspector_undo(cue, "Edit OSC Cue")
+        finally:
+            self._syncing_osc = False
+
+    def _build_basics_tab(self) -> QWidget:
+        w = QWidget()
+        outer_l = QVBoxLayout(w)
+        outer_l.setContentsMargins(12, 12, 12, 12)
+        outer_l.setSpacing(0)
+
+        card_row = QHBoxLayout()
+        card_row.setSpacing(14)
+        card_style = (
+            "QFrame#basicsCard {"
+            "  background-color: #1c1e21;"
+            "  border: 1px solid #35383d;"
+            "  border-radius: 8px;"
+            "}"
+            "QLabel#basicsCardTitle {"
+            "  color: #f1f3f4;"
+            "  font-weight: 700;"
+            "  font-size: 14px;"
+            "  border: none;"
+            "  border-bottom: 1px solid #2f3237;"
+            "  padding-bottom: 6px;"
+            "  background: transparent;"
+            "}"
+            "QLabel#basicsFieldLabel {"
+            "  color: #b0b7c0;"
+            "  font-size: 13px;"
+            "  font-weight: 500;"
+            "  border: none;"
+            "  background: transparent;"
+            "}"
+            "QLineEdit, QComboBox, QSpinBox {"
+            "  background-color: #121417;"
+            "  border: 1px solid #3a3e44;"
+            "  border-radius: 5px;"
+            "  color: #f1f3f4;"
+            "  font-size: 13px;"
+            "  padding: 4px 8px;"
+            "  min-height: 22px;"
+            "}"
+            "QLineEdit:focus, QComboBox:focus, QSpinBox:focus {"
+            "  border: 1px solid #4da3ff;"
+            "}"
+        )
+
+        def _lbl(text: str) -> QLabel:
+            lb = QLabel(text)
+            lb.setObjectName("basicsFieldLabel")
+            return lb
+
+        self._syncing_basics = False
+        self.b_armed = make_toggle_button("Armed (Enable cue playback)")
+        self.b_armed.toggled.connect(self._on_basics_armed_toggled)
+        self.b_number = QLineEdit()
+        self.b_name = QLineEdit()
+        self.b_notes = QLineEdit()
+        self.b_pre_wait = QSpinBox()
+        self.b_pre_wait.setRange(0, 3600000)
+        self.b_pre_wait.setSuffix(" ms")
+        self.b_dur = QLineEdit("00:00:000")
+        self.b_dur.setPlaceholderText("MM:SS:MS")
+        self.b_dur.setToolTip("Duration in MM:SS:MS (e.g. 01:23:450)")
+        self.b_post_wait = QSpinBox()
+        self.b_post_wait.setRange(0, 3600000)
+        self.b_post_wait.setSuffix(" ms")
+        self.b_follow = QComboBox()
+        self.b_follow.addItems(["none", "auto_continue", "auto_follow"])
+        self.b_hotkey = HotkeyEdit()
+        self.b_hotkey.setToolTip("Press a single key, F-key, special key (e.g. Home), or combo (e.g. Ctrl+1). App shortcuts are reserved.")
+        self.b_osc = QLineEdit()
+        self.b_osc.setPlaceholderText("/cue/1/start")
+        self.b_target = QComboBox()
+        self.b_skip = make_toggle_button("Skip automatically when disarmed")
+
+        self.b_multi_lbl = QLabel("")
+        self.b_multi_lbl.setStyleSheet("color: #8ab4f8; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+        self.b_multi_lbl.setVisible(False)
+
+        # Row background color swatches + Custom + Clear (applies to all selected cues)
+        row_col_bar = QWidget()
+        row_col_bar.setStyleSheet("background: transparent; border: none;")
+        row_col_l = QHBoxLayout(row_col_bar)
+        row_col_l.setContentsMargins(0, 0, 0, 0)
+        row_col_l.setSpacing(4)
+        for cname, chex in (
+            ("Red", "#9e2a2b"),
+            ("Orange", "#c86d1f"),
+            ("Yellow", "#b59410"),
+            ("Green", "#2a7b4c"),
+            ("Teal", "#1d7a85"),
+            ("Blue", "#28589c"),
+            ("Purple", "#6a3d9a"),
+            ("Pink", "#9c3b6e"),
+        ):
+            sw = QPushButton()
+            sw.setFixedSize(22, 22)
+            sw.setToolTip(f"Set row color: {cname} (applies to all selected cues)")
+            sw.setCursor(Qt.PointingHandCursor)
+            sw.setStyleSheet(
+                f"QPushButton {{ background-color: {chex}; border: 1px solid #555; border-radius: 4px; padding: 0; }}"
+                f"QPushButton:hover {{ border: 2px solid #ffffff; }}"
+            )
+            sw.clicked.connect(lambda _c=False, hx=chex: self._apply_row_color_to_selected(hx))
+            row_col_l.addWidget(sw)
+        custom_col_btn = QPushButton("Custom…")
+        custom_col_btn.setToolTip("Pick a custom row background color for all selected cues")
+        custom_col_btn.clicked.connect(self._pick_custom_row_color)
+        clear_col_btn = QPushButton("Clear")
+        clear_col_btn.setToolTip("Clear row background color on all selected cues")
+        clear_col_btn.clicked.connect(lambda: self._apply_row_color_to_selected(None))
+        row_col_l.addWidget(custom_col_btn)
+        row_col_l.addWidget(clear_col_btn)
+        row_col_l.addStretch(1)
+
+        # Left Card: Single-cue identity & triggers
+        left_box = QFrame()
+        left_box.setObjectName("basicsCard")
+        left_box.setStyleSheet(card_style)
+        left_outer = QVBoxLayout(left_box)
+        left_outer.setContentsMargins(16, 14, 16, 14)
+        left_outer.setSpacing(10)
+        left_title = QLabel("Cue Details")
+        left_title.setObjectName("basicsCardTitle")
+        left_outer.addWidget(left_title)
+        left_form = QFormLayout()
+        left_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        left_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        left_form.setHorizontalSpacing(12)
+        left_form.setVerticalSpacing(8)
+        left_form.addRow(_lbl("Cue #:"), self.b_number)
+        left_form.addRow(_lbl("Cue Name:"), self.b_name)
+        left_form.addRow(_lbl("SM Notes:"), self.b_notes)
+        left_form.addRow(_lbl("Hotkey:"), self.b_hotkey)
+        left_form.addRow(_lbl("OSC Trigger:"), self.b_osc)
+        left_form.addRow(_lbl("Target Cue:"), self.b_target)
+        left_outer.addLayout(left_form)
+        left_outer.addStretch(1)
+
+        # Right Card: Multi-select editable timing, status & row coloring
+        right_box = QFrame()
+        right_box.setObjectName("basicsCard")
+        right_box.setStyleSheet(card_style)
+        right_outer = QVBoxLayout(right_box)
+        right_outer.setContentsMargins(16, 14, 16, 14)
+        right_outer.setSpacing(10)
+        right_title = QLabel("Timing, Playback & Color  (Multi-Select)")
+        right_title.setObjectName("basicsCardTitle")
+        right_outer.addWidget(right_title)
+        right_outer.addWidget(self.b_multi_lbl)
+        right_form = QFormLayout()
+        right_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        right_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        right_form.setHorizontalSpacing(12)
+        right_form.setVerticalSpacing(8)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(6)
+        status_row.addWidget(self.b_armed)
+        status_row.addWidget(self.b_skip)
+        status_row.addStretch(1)
+        right_form.addRow(_lbl("Status:"), status_row)
+        right_form.addRow(_lbl("Row Color:"), row_col_bar)
+        right_form.addRow(_lbl("Pre-Wait:"), self.b_pre_wait)
+        right_form.addRow(_lbl("Duration:"), self.b_dur)
+        right_form.addRow(_lbl("Post-Wait:"), self.b_post_wait)
+        right_form.addRow(_lbl("Follow Mode:"), self.b_follow)
+        right_outer.addLayout(right_form)
+
+        apply_btn = QPushButton("Apply Basics")
+        apply_btn.clicked.connect(lambda: self._apply_basics_to_selected(keep_focus=False, field=None))
+        right_outer.addWidget(apply_btn)
+        right_outer.addStretch(1)
+
+        card_row.addWidget(left_box, 1)
+        card_row.addWidget(right_box, 1)
+        outer_l.addLayout(card_row, 1)
+
+        for le, fld in (
+            (self.b_number, "number"),
+            (self.b_name, "name"),
+            (self.b_notes, "notes"),
+            (self.b_dur, "duration_ms"),
+            (self.b_hotkey, "hotkey"),
+            (self.b_osc, "osc_trigger"),
+        ):
+            le.editingFinished.connect(lambda f=fld: self._apply_basics_to_selected(keep_focus=True, field=f))
+        self.b_pre_wait.valueChanged.connect(lambda _v: self._apply_basics_to_selected(keep_focus=True, field="pre_wait_ms"))
+        self.b_post_wait.valueChanged.connect(lambda _v: self._apply_basics_to_selected(keep_focus=True, field="post_wait_ms"))
+        self.b_follow.currentTextChanged.connect(lambda _t: self._apply_basics_to_selected(keep_focus=True, field="follow_mode"))
+        self.b_target.currentIndexChanged.connect(lambda _i: self._apply_basics_to_selected(keep_focus=True, field="target_cue_id"))
+        self.b_skip.toggled.connect(lambda _c: self._apply_basics_to_selected(keep_focus=True, field="skip_if_disarmed"))
+        return w
+
+    def _setup_shortcuts(self) -> None:
+        esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        esc.setContext(Qt.ApplicationShortcut)
+        esc.activated.connect(self._on_escape_pressed)
+
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=lambda: self.lock_btn.toggle())
+        save_sc = QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_current_show)
+        save_sc.setContext(Qt.ApplicationShortcut)
+        if sys.platform == "darwin":
+            ctrl_save_sc = QShortcut(QKeySequence("Meta+S"), self, activated=self.save_current_show)
+            ctrl_save_sc.setContext(Qt.ApplicationShortcut)
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self.undo_stack.undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.undo_stack.redo)
+        QShortcut(QKeySequence("Ctrl+G"), self, activated=lambda: self._group_selected_cues(GroupMode.TIMELINE.value))
+        QShortcut(QKeySequence("Ctrl+C"), self, activated=self._copy_selected_cues)
+        QShortcut(QKeySequence("Ctrl+V"), self, activated=self._paste_copied_cues)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._jump_to_cue_dialog)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_blackout)
+        cancel_panic_sc = QShortcut(QKeySequence("`"), self, activated=self._cancel_panic)
+        cancel_panic_sc.setContext(Qt.ApplicationShortcut)
+
+        for key_seq, handler in (
+            (Qt.Key_Space, self._trigger_go),
+            ("L", self._load_selected),
+            ("S", self._stop_selected),
+            ("P", self._pause_selected),
+            ("V", self._preview_selected),
+            ("C", self._cycle_follow_selected),
+            ("G", self._jump_to_cue_dialog),
+            (Qt.Key_Delete, self._delete_selected),
+            (Qt.Key_Backspace, self._delete_selected),
+        ):
+            sc = QShortcut(QKeySequence(key_seq), self)
+            sc.setContext(Qt.ApplicationShortcut)
+            sc.activated.connect(lambda fn=handler: self._run_if_armed(fn))
+
+        QShortcut(QKeySequence("Alt+Up"), self.cue_table, activated=lambda: self._nudge_selected_row(-1))
+        QShortcut(QKeySequence("Alt+Down"), self.cue_table, activated=lambda: self._nudge_selected_row(1))
+
+    def _bind_show_to_ui(self) -> None:
+        self.cue_model.refresh_all()
+        self.light_inspector.bind_show(self.engine.show)
+        self.group_inspector.bind_show(self.engine.show)
+        self.cards_inspector.bind_show(self.engine.show)
+        wr_port = int(getattr(self.engine.show.settings, "web_remote_port", 7774) or 7774)
+        if hasattr(self, "web_remote_port_spin") and self.web_remote_port_spin.value() != wr_port:
+            self.web_remote_port_spin.blockSignals(True)
+            self.web_remote_port_spin.setValue(wr_port)
+            self.web_remote_port_spin.blockSignals(False)
+            self._restart_web_remote(wr_port)
+        self.lock_btn.setChecked(self.engine.show.settings.show_locked)
+        self.auto_num_chk.setChecked(self.engine.show.settings.auto_number_cues)
+        self._set_show_locked(self.engine.show.settings.show_locked)
+        self._update_window_title()
+        if self.engine.show.cues:
+            self.cue_table.selectRow(0)
+            self._sync_inspector_to_cue(self.engine.show.cues[0])
+        self._patch_snapshot = self._capture_patch_snapshot()
+        self._cue_snapshots = {c.id: copy.deepcopy(c) for c in self.engine.show.cues}
+        self._cards_snapshot = copy.deepcopy(self.engine.show.cards_grid)
+        self._saved_snapshot = self._serialize_show_snapshot()
+        self.engine.preload_hotkey_cues()
+        self._schedule_preflight()
+        skipped = list(getattr(self.engine.show, "_skipped_cue_types", []) or [])
+        if skipped:
+            self.statusBar().showMessage(
+                f"Omitted {len(skipped)} non-lighting cue(s) from show file (use Save As to preserve original).",
+                7000,
+            )
+        self.cue_table.setFocus(Qt.OtherFocusReason)
+
+    def _selected_cues(self) -> list[BaseCue]:
+        sm = self.cue_table.selectionModel()
+        out: list[BaseCue] = []
+        if sm is not None:
+            for idx in sorted(sm.selectedRows(), key=lambda i: i.row()):
+                c = self.cue_model.cue_at(idx.row())
+                if c is not None:
+                    out.append(c)
+        if not out:
+            cur = self._selected_cue()
+            if cur is not None:
+                out.append(cur)
+        return out
+
+    def _commit_multi_cue_undo(
+        self,
+        before_map: dict[str, BaseCue],
+        after_map: dict[str, BaseCue],
+        label: str = "Edit Selected Cues",
+    ) -> None:
+        if self._restoring_undo or before_map == after_map:
+            return
+        win = self
+
+        class _MultiCueSnapshotCommand(QUndoCommand):
+            def __init__(self) -> None:
+                super().__init__(label)
+                self._skip_first = True
+
+            def _apply(self, snap_map: dict[str, BaseCue]) -> None:
+                win._restoring_undo = True
+                try:
+                    show = win.engine.show
+                    for cid, snap in snap_map.items():
+                        idx = show.cue_index(cid)
+                        if idx >= 0:
+                            show.cues[idx] = copy.deepcopy(snap)
+                            win._cue_snapshots[cid] = copy.deepcopy(snap)
+                            win.cue_model.refresh_cue(cid)
+                    win.cue_table.viewport().update()
+                    sel = win._selected_cue()
+                    if sel is not None:
+                        win._sync_inspector_to_cue(sel)
+                    win._schedule_preflight()
+                finally:
+                    win._restoring_undo = False
+
+            def undo(self) -> None:
+                self._apply(before_map)
+
+            def redo(self) -> None:
+                if self._skip_first:
+                    self._skip_first = False
+                    return
+                self._apply(after_map)
+
+        for cid, snap in after_map.items():
+            self._cue_snapshots[cid] = copy.deepcopy(snap)
+        self.undo_stack.push(_MultiCueSnapshotCommand())
+
+    def _apply_row_color_to_selected(self, hex_color: str | None) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        targets = self._selected_cues()
+        if not targets:
+            return
+        before_map = {c.id: copy.deepcopy(c) for c in targets}
+        for c in targets:
+            c.row_color = hex_color
+            self.cue_model.refresh_cue(c.id)
+        after_map = {c.id: copy.deepcopy(c) for c in targets}
+        self._commit_multi_cue_undo(before_map, after_map, "Change Row Color")
+        self.cue_table.viewport().update()
+        self._schedule_preflight()
+
+    def _pick_custom_row_color(self) -> None:
+        targets = self._selected_cues()
+        if not targets:
+            return
+        cur = str(getattr(targets[0], "row_color", None) or "#28589c")
+        col = QColorDialog.getColor(QColor(cur), self, "Select Row Background Color")
+        if col.isValid():
+            self._apply_row_color_to_selected(col.name())
+
+    def _selected_cue(self) -> BaseCue | None:
+        idx = self.cue_table.currentIndex()
+        if idx.isValid():
+            return self.cue_model.cue_at(idx.row())
+        return self.engine.show.get_cue(self.engine.standby_cue_id)
+
+    def _on_table_clicked(self, index) -> None:
+        if index.isValid():
+            cue = self.cue_model.cue_at(index.row())
+            if cue is not None:
+                self.engine.set_standby(cue.id)
+                self._sync_inspector_to_cue(cue)
+
+    def _on_table_row_changed(self, current, _previous) -> None:
+        cue = self.cue_model.cue_at(current.row()) if current.isValid() else None
+        if cue is not None:
+            self.engine.set_standby(cue.id)
+            self._sync_inspector_to_cue(cue)
+
+    def _sync_inspector_to_cue(self, cue: BaseCue) -> None:
+        if not self._restoring_undo:
+            self._cue_snapshots[cue.id] = copy.deepcopy(cue)
+            self._patch_snapshot = self._capture_patch_snapshot()
+        self._syncing_basics = True
+        try:
+            self.b_armed.setChecked(bool(cue.armed))
+            self.b_number.setText(cue.number)
+            self.b_name.setText(cue.name)
+            self.b_notes.setText(cue.notes)
+            self.b_pre_wait.setValue(cue.pre_wait_ms)
+            self.b_dur.setText(format_mm_ss_ms(cue.duration_ms))
+            self.b_post_wait.setValue(cue.post_wait_ms)
+            self.b_follow.setCurrentText(cue.follow_mode)
+            self.b_hotkey.setText(cue.hotkey or "")
+            self.b_osc.setText(cue.osc_trigger or "")
+            self.b_skip.setChecked(cue.skip_if_disarmed)
+
+            self.b_target.clear()
+            self.b_target.addItem("(None)", None)
+            for c in self.engine.show.cues:
+                if c.id != cue.id:
+                    self.b_target.addItem(f"{c.number}: {c.name}", c.id)
+            t_idx = self.b_target.findData(cue.target_cue_id)
+            self.b_target.setCurrentIndex(max(0, t_idx))
+            sel_cues = self._selected_cues()
+            if hasattr(self, "b_multi_lbl"):
+                if len(sel_cues) > 1:
+                    self.b_multi_lbl.setText(
+                        f"Editing {len(sel_cues)} selected cues (Row Color, Armed, Skip, Pre/Dur/Post, Follow)"
+                    )
+                    self.b_multi_lbl.setVisible(True)
+                else:
+                    self.b_multi_lbl.setVisible(False)
+        finally:
+            self._syncing_basics = False
+
+        self.light_inspector.bind_cue(cue if isinstance(cue, (LightCue, ChaseCue)) else None)
+        self.group_inspector.bind_cue(
+            cue if isinstance(cue, GroupCue) else self.engine.show.parent_group_of(cue.id)
+        )
+
+        if isinstance(cue, (LightCue, ChaseCue)):
+            self.inspector_tabs.setCurrentWidget(self.light_inspector)
+        elif isinstance(cue, GroupCue):
+            self.inspector_tabs.setCurrentWidget(self.group_inspector)
+        elif isinstance(cue, OscCue):
+            self._syncing_osc = True
+            try:
+                self._refresh_osc_patch_list()
+                patches = list((self.engine.show.settings.osc_patches or {"Main": {}}).keys())
+                if cue.osc_patch in patches:
+                    self.o_patch_combo.setCurrentText(cue.osc_patch)
+                self._refresh_osc_templates()
+                self.o_addr_edit.setText(cue.osc_address)
+                self.o_args_edit.setText(cue.osc_args)
+                self._sync_osc_template_from_address()
+            finally:
+                self._syncing_osc = False
+            self.inspector_tabs.setCurrentWidget(self.osc_inspector)
+
+    @staticmethod
+    def _parse_mm_ss_ms(text: str) -> int | None:
+        s = text.strip()
+        if not s:
+            return None
+        parts = s.split(":")
+        try:
+            if len(parts) == 3:
+                return max(0, int(parts[0]) * 60_000 + int(parts[1]) * 1000 + int(parts[2]))
+            if len(parts) == 2:
+                return max(0, int(parts[0]) * 60_000 + int(float(parts[1]) * 1000))
+            return max(0, int(float(s)))
+        except ValueError:
+            return None
+
+    def _on_basics_armed_toggled(self, checked: bool) -> None:
+        if getattr(self, "_syncing_basics", False):
+            return
+        targets = self._selected_cues()
+        if not targets:
+            return
+        if self.engine.show.settings.show_locked:
+            self.b_armed.blockSignals(True)
+            self.b_armed.setChecked(bool(targets[0].armed))
+            self.b_armed.blockSignals(False)
+            self.show_lock_toast()
+            return
+        before_map = {c.id: copy.deepcopy(c) for c in targets}
+        for c in targets:
+            c.armed = bool(checked)
+            self.cue_model.refresh_cue(c.id)
+        after_map = {c.id: copy.deepcopy(c) for c in targets}
+        self._commit_multi_cue_undo(before_map, after_map, "Toggle Armed")
+
+    def _apply_basics_to_selected(self, keep_focus: bool = False, field: str | None = None) -> None:
+        if getattr(self, "_syncing_basics", False):
+            return
+        targets = self._selected_cues()
+        cue = self._selected_cue()
+        if cue is None or not targets:
+            return
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            self._sync_inspector_to_cue(cue)
+            return
+
+        # Multi-select editing: apply shared fields only (never overwrite unique fields like # / name / hotkey)
+        if len(targets) > 1:
+            before_map = {c.id: copy.deepcopy(c) for c in targets}
+            parsed_dur = self._parse_mm_ss_ms(self.b_dur.text()) if field in (None, "duration_ms") else None
+            for c in targets:
+                if field in (None, "armed"):
+                    c.armed = self.b_armed.isChecked()
+                if field in (None, "skip_if_disarmed"):
+                    c.skip_if_disarmed = self.b_skip.isChecked()
+                if field in (None, "pre_wait_ms"):
+                    c.pre_wait_ms = self.b_pre_wait.value()
+                if field in (None, "duration_ms") and parsed_dur is not None:
+                    c.duration_ms = parsed_dur
+                if field in (None, "post_wait_ms"):
+                    c.post_wait_ms = self.b_post_wait.value()
+                if field in (None, "follow_mode"):
+                    c.follow_mode = self.b_follow.currentText()
+                self.cue_model.refresh_cue(c.id)
+            after_map = {c.id: copy.deepcopy(c) for c in targets}
+            self._commit_multi_cue_undo(before_map, after_map, "Edit Selected Cues")
+            if field in (None, "duration_ms") and parsed_dur is not None:
+                self._syncing_basics = True
+                self.b_dur.setText(format_mm_ss_ms(parsed_dur))
+                self._syncing_basics = False
+            self._schedule_preflight()
+            if not keep_focus:
+                self.cue_table.setFocus(Qt.OtherFocusReason)
+            return
+
+        new_num = self.b_number.text().strip()
+        if new_num and self.engine.show.is_number_taken(new_num, exclude_id=cue.id):
+            self.statusBar().showMessage(f"Cue number '{new_num}' is already in use.", 4000)
+            self._syncing_basics = True
+            self.b_number.setText(cue.number)
+            self._syncing_basics = False
+            return
+        new_name = self.b_name.text().strip()
+        if not new_name:
+            if not keep_focus:
+                QMessageBox.warning(self, "Invalid Name", "Cue name cannot be blank.")
+            self._syncing_basics = True
+            self.b_name.setText(cue.name)
+            self._syncing_basics = False
+            return
+        if self.engine.show.is_name_taken(new_name, exclude_id=cue.id):
+            if not keep_focus:
+                QMessageBox.warning(self, "Duplicate Cue Name", f"Another cue is already named '{new_name}'.")
+            self._syncing_basics = True
+            self.b_name.setText(cue.name)
+            self._syncing_basics = False
+            return
+        old_num = cue.number
+        cue.armed = self.b_armed.isChecked()
+        cue.number = new_num
+        if new_num != old_num:
+            if hasattr(self, "cards_inspector"):
+                self.cards_inspector.refresh_cards()
+            self._schedule_preflight()
+        cue.name = new_name
+        cue.notes = self.b_notes.text().strip()
+        cue.pre_wait_ms = self.b_pre_wait.value()
+        parsed_dur = self._parse_mm_ss_ms(self.b_dur.text())
+        if parsed_dur is not None:
+            cue.duration_ms = parsed_dur
+        self._syncing_basics = True
+        self.b_dur.setText(format_mm_ss_ms(cue.duration_ms))
+        self._syncing_basics = False
+        cue.post_wait_ms = self.b_post_wait.value()
+        cue.follow_mode = self.b_follow.currentText()
+        raw_hk = self.b_hotkey.text().strip()
+        if raw_hk:
+            if not self._is_valid_hotkey(raw_hk):
+                self._syncing_basics = True
+                self.b_hotkey.setText(cue.hotkey or "")
+                self._syncing_basics = False
+                msg = f"Invalid hotkey '{raw_hk}'. Use a single key or combination (e.g. 9, F1, Ctrl+1)."
+                self.statusBar().showMessage(msg, 4500)
+                QMessageBox.warning(self, "Invalid Hotkey", msg)
+                raw_hk = cue.hotkey or ""
+            else:
+                conflict = self._check_reserved_hotkey(raw_hk)
+                if conflict is not None:
+                    self._syncing_basics = True
+                    self.b_hotkey.setText(cue.hotkey or "")
+                    self._syncing_basics = False
+                    msg = f"Hotkey '{raw_hk}' is reserved by QCue ({conflict}). Choose a different key."
+                    self.statusBar().showMessage(msg, 4500)
+                    QMessageBox.warning(self, "Reserved Hotkey", msg)
+                    raw_hk = cue.hotkey or ""
+        cue.hotkey = raw_hk or None
+        if cue.hotkey and cue.armed:
+            self.engine.load_cue(cue.id)
+        cue.osc_trigger = self.b_osc.text().strip() or None
+        cue.target_cue_id = self.b_target.currentData()
+        cue.skip_if_disarmed = self.b_skip.isChecked()
+        self.cue_model.refresh_cue(cue.id)
+        self._commit_cue_inspector_undo(cue, "Edit Basics")
+        if not keep_focus:
+            self.cue_table.setFocus(Qt.OtherFocusReason)
+
+    _RESERVED_HOTKEYS: dict[str, str] = {
+        "esc": "Stop / Blackout",
+        "escape": "Stop / Blackout",
+        "space": "GO",
+        " ": "GO",
+        "l": "Load selected cue",
+        "s": "Stop selected cue",
+        "p": "Pause / Resume selected cue",
+        "v": "Preview selected cue",
+        "c": "Cycle Follow Mode",
+        "g": "Jump to cue",
+        "del": "Delete selected cue",
+        "delete": "Delete selected cue",
+        "backspace": "Delete selected cue",
+        "f11": "Toggle Stage Output",
+        "`": "Cancel Stop fade",
+        "ctrl+l": "Toggle Show Lock",
+        "ctrl+s": "Save show",
+        "meta+s": "Save show",
+        "ctrl+z": "Undo",
+        "ctrl+y": "Redo",
+        "ctrl+g": "Group selected cues",
+        "ctrl+c": "Copy selected cues",
+        "ctrl+v": "Paste cues",
+        "ctrl+f": "Jump to cue",
+        "ctrl+b": "Toggle Blackout",
+        "ctrl+o": "Toggle Stage Output",
+        "alt+up": "Move cue up",
+        "alt+down": "Move cue down",
+    }
+
+    _VALID_MODIFIERS = frozenset({"ctrl", "cmd", "command", "meta", "alt", "opt", "option", "shift"})
+    _VALID_SPECIAL_KEYS = frozenset({
+        "space", "enter", "return", "tab", "esc", "escape",
+        "up", "down", "left", "right", "home", "end",
+        "pageup", "pgup", "pagedown", "pgdown", "insert", "ins",
+        "delete", "del", "backspace",
+        *(f"f{i}" for i in range(1, 25)),
+    })
+
+    @classmethod
+    def _is_valid_hotkey(cls, hotkey: str) -> bool:
+        """Allow only a single key or modifier+single-key combination."""
+        raw = hotkey.strip().lower()
+        if not raw:
+            return True
+        if raw == "+":
+            return True
+        parts = [p.strip() for p in raw.split("+")]
+        if any(not p for p in parts):
+            return False
+        keys = [p for p in parts if p not in cls._VALID_MODIFIERS]
+        if len(keys) != 1:
+            return False
+        key = keys[0]
+        return len(key) == 1 or key in cls._VALID_SPECIAL_KEYS
+
+    @classmethod
+    def _check_reserved_hotkey(cls, hotkey: str) -> str | None:
+        """Return the conflicting app action name if hotkey is reserved, else None."""
+        norm = hotkey.strip().lower().replace(" ", "")
+        norm = norm.replace("cmd+", "meta+").replace("command+", "meta+")
+        if norm in cls._RESERVED_HOTKEYS:
+            return cls._RESERVED_HOTKEYS[norm]
+        return cls._RESERVED_HOTKEYS.get(hotkey.strip().lower())
+
+    def _on_cue_field_edited(self, cue_id: str, field: str, old_val: Any, new_val: Any) -> None:
+        if field == "hotkey" and new_val:
+            if not self._is_valid_hotkey(str(new_val)):
+                msg = f"Invalid hotkey '{new_val}'. Use a single key or combination (e.g. 9, F1, Ctrl+1)."
+                self.statusBar().showMessage(msg, 4500)
+                QMessageBox.warning(self, "Invalid Hotkey", msg)
+                self.cue_model.refresh_cue(cue_id)
+                return
+            conflict = self._check_reserved_hotkey(str(new_val))
+            if conflict is not None:
+                msg = f"Hotkey '{new_val}' is reserved by QCue ({conflict}). Choose a different key."
+                self.statusBar().showMessage(msg, 4500)
+                QMessageBox.warning(self, "Reserved Hotkey", msg)
+                self.cue_model.refresh_cue(cue_id)
+                return
+        if field == "number" and self.engine.show.is_number_taken(str(new_val), exclude_id=cue_id):
+            self.statusBar().showMessage(f"Cue number '{new_val}' is already in use.", 4000)
+            self.cue_model.refresh_cue(cue_id)
+            return
+        if field == "name":
+            cleaned = str(new_val).strip()
+            if not cleaned or self.engine.show.is_name_taken(cleaned, exclude_id=cue_id):
+                self.statusBar().showMessage(f"Cue name '{cleaned}' must be unique and non-empty.", 4000)
+                self.cue_model.refresh_cue(cue_id)
+                return
+            new_val = cleaned
+        cmd = EditCueFieldCommand(self.cue_model, self.engine.show, cue_id, field, old_val, new_val)
+        self.undo_stack.push(cmd)
+        if field == "hotkey" and new_val:
+            c = self.engine.show.get_cue(cue_id)
+            if c is not None and c.armed:
+                self.engine.load_cue(cue_id)
+        sel = self._selected_cue()
+        if sel is not None and sel.id == cue_id:
+            self._sync_inspector_to_cue(sel)
+
+    def _on_editor_active_changed(self, active: bool) -> None:
+        self._editor_active = active
+        self._update_spacebar_indicator()
+
+    def _on_focus_changed(self, _old, new) -> None:
+        self._update_spacebar_indicator(new)
+
+    def _is_spacebar_armed(self) -> bool:
+        focus_widget = QApplication.focusWidget()
+        in_text = isinstance(
+            focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox)
+        )
+        return (not self._editor_active) and (not in_text)
+
+    def _run_if_armed(self, fn) -> None:
+        if self._is_spacebar_armed():
+            fn()
+
+    def show_lock_toast(self) -> None:
+        """Display an unintrusive floating toast when user attempts an edit while Show Lock is active."""
+        self._lock_toast.adjustSize()
+        x = max(12, self.width() - self._lock_toast.width() - 18)
+        y = max(12, self.height() - self._lock_toast.height() - 36)
+        self._lock_toast.move(x, y)
+        self._lock_toast.raise_()
+        self._lock_toast.show()
+        self._lock_toast_timer.start(1800)
+
+    def eventFilter(self, obj, event) -> bool:
+        if self.engine.show.settings.show_locked and isinstance(obj, QWidget):
+            # Allow tab switching on inspector_tabs.tabBar(), row selection in cue_table, and transport hotkeys
+            if (
+                self.inspector_tabs.isAncestorOf(obj)
+                and obj is not self.inspector_tabs.tabBar()
+                and not self.inspector_tabs.tabBar().isAncestorOf(obj)
+            ):
+                if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.Wheel):
+                    self.show_lock_toast()
+                    return True
+                if event.type() == QEvent.KeyPress and event.key() not in (
+                    Qt.Key_Space,
+                    Qt.Key_Escape,
+                    Qt.Key_P,
+                    Qt.Key_Tab,
+                    Qt.Key_Backtab,
+                ):
+                    self.show_lock_toast()
+                    return True
+            if (obj is self.cue_table or self.cue_table.isAncestorOf(obj)) and event.type() == QEvent.MouseButtonDblClick:
+                self.show_lock_toast()
+                return True
+        port_spin = getattr(self, "osc_p_port", None)
+        osc_patch_fields = (
+            getattr(self, "osc_p_name", None),
+            getattr(self, "osc_p_host", None),
+            port_spin,
+            port_spin.lineEdit() if port_spin is not None else None,
+        )
+        osc_cue_fields = (
+            getattr(self, "o_addr_edit", None),
+            getattr(self, "o_args_edit", None),
+        )
+        if event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_Escape:
+            if obj in osc_patch_fields or obj in osc_cue_fields:
+                event.accept()
+                return True
+        if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+            if obj in osc_patch_fields:
+                item = self.osc_patch_list.currentItem()
+                if item is not None:
+                    self._on_osc_patch_selected(item)
+                else:
+                    self.osc_p_name.clear()
+                    self.osc_p_host.setText("127.0.0.1")
+                    self.osc_p_port.setValue(53000)
+                    self._update_osc_patch_buttons()
+                obj.clearFocus()
+                self.cue_table.setFocus()
+                return True
+            if obj in osc_cue_fields:
+                cue = self._selected_cue()
+                self._syncing_osc = True
+                try:
+                    if isinstance(cue, OscCue):
+                        self.o_addr_edit.setText(cue.osc_address)
+                        self.o_args_edit.setText(cue.osc_args)
+                    obj.clearFocus()
+                    self.cue_table.setFocus()
+                finally:
+                    self._syncing_osc = False
+                return True
+        if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            fw = QApplication.focusWidget()
+            if fw is not None and self.isAncestorOf(fw):
+                spin = fw.parent() if isinstance(fw.parent(), (QSpinBox, QDoubleSpinBox)) else (
+                    fw if isinstance(fw, (QSpinBox, QDoubleSpinBox)) else None
+                )
+                if spin is not None:
+                    spin.interpretText()
+                    spin.clearFocus()
+                    self.cue_table.setFocus(Qt.OtherFocusReason)
+                    return True
+                if isinstance(fw, QLineEdit):
+                    fw.editingFinished.emit()
+                    fw.clearFocus()
+                    self.cue_table.setFocus(Qt.OtherFocusReason)
+                    return True
+        if event.type() == QEvent.KeyPress and self._is_spacebar_armed():
+            if event.key() == Qt.Key_P and not (
+                event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)
+            ):
+                self._pause_selected()
+                return True
+            if event.key() not in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_unknown):
+                mods = event.modifiers()
+                combo_parts: list[str] = []
+                if mods & Qt.ControlModifier:
+                    combo_parts.append("ctrl")
+                if mods & Qt.AltModifier:
+                    combo_parts.append("alt")
+                if mods & Qt.MetaModifier:
+                    combo_parts.append("meta")
+                if mods & Qt.ShiftModifier:
+                    combo_parts.append("shift")
+                base_key = QKeySequence(event.key()).toString().strip().lower()
+                if base_key:
+                    combo_parts.append(base_key)
+                    pressed_norm = "+".join(combo_parts)
+                    def _norm_hk(raw: str) -> str:
+                        s = raw.strip().lower().replace(" ", "")
+                        s = s.replace("cmd+", "meta+").replace("command+", "meta+").replace("opt+", "alt+").replace("option+", "alt+")
+                        parts = [p for p in s.split("+") if p]
+                        mod_order = {"ctrl": 0, "alt": 1, "meta": 2, "shift": 3}
+                        m = sorted((p for p in parts if p in mod_order), key=lambda p: mod_order[p])
+                        k = [p for p in parts if p not in mod_order]
+                        return "+".join(m + k)
+                    matched = [
+                        cue
+                        for cue in self.engine.show.cues
+                        if cue.hotkey and _norm_hk(cue.hotkey) == pressed_norm
+                    ]
+                    if matched:
+                        for cue in matched:
+                            self.engine.trigger_out_of_band(cue.id, source="hotkey")
+                        names = ", ".join(c.name for c in matched)
+                        self.statusBar().showMessage(f"Hotkey [{matched[0].hotkey}] -> {names}", 2500)
+                        return True
+        return super().eventFilter(obj, event)
+
+    def _on_combo_activated(self, combo: QComboBox) -> None:
+        combo.clearFocus()
+        self.cue_table.setFocus(Qt.OtherFocusReason)
+        self._update_spacebar_indicator(self.cue_table)
+
+    def _update_spacebar_indicator(self, focus_widget=None) -> None:
+        if focus_widget is None:
+            focus_widget = QApplication.focusWidget()
+        in_text = isinstance(
+            focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox)
+        ) or (isinstance(focus_widget, QComboBox) and focus_widget.isEditable())
+        armed = (not self._editor_active) and (not in_text)
+        if armed:
+            self.spacebar_led.setText("SPACEBAR ARMED")
+            self.spacebar_led.setStyleSheet(
+                "background-color: #1E5631; color: #E6ECE8; padding: 3px 8px; border-radius: 3px; font-weight: 700;"
+            )
+        else:
+            self.spacebar_led.setText("TEXT INPUT (Esc=Stop)")
+            self.spacebar_led.setStyleSheet(
+                "background-color: #6B4C11; color: #E6ECE8; padding: 3px 8px; border-radius: 3px; font-weight: 700;"
+            )
+
+    def _trigger_go(self) -> None:
+        if self._editor_active:
+            return
+        self.engine.go()
+        if self.engine.standby_cue_id:
+            row = self.cue_model.row_for_cue(self.engine.standby_cue_id)
+            if row >= 0:
+                self.cue_table.selectRow(row)
+        else:
+            self.cue_table.clearSelection()
+            self.cue_table.selectionModel().clearCurrentIndex()
+
+    def _on_escape_pressed(self) -> None:
+        if self._editor_active:
+            self.cue_table.setFocus(Qt.OtherFocusReason)
+        self.engine.panic()
+
+    def _cancel_panic(self) -> None:
+        if self.engine.cancel_panic():
+            self.cue_model.refresh_all()
+            self.statusBar().showMessage("STOP cancelled — restored previous playback & levels", 3000)
+
+    def _load_selected(self) -> None:
+        cue = self._selected_cue()
+        if cue:
+            self.engine.load_cue(cue.id)
+
+    def _stop_selected(self) -> None:
+        cue = self._selected_cue()
+        active_states = (CueState.PRE_WAIT, CueState.RUNNING, CueState.PAUSED, CueState.POST_WAIT)
+        if cue and self.engine.get_state(cue.id) in active_states:
+            self.engine.stop_cue(cue.id)
+            return
+        stopped_any = False
+        for cid in list(self.engine.active_cue_ids()):
+            if self.engine.get_state(cid) in active_states:
+                self.engine.stop_cue(cid)
+                stopped_any = True
+        if not stopped_any and cue:
+            self.engine.stop_cue(cue.id)
+
+    def _pause_selected(self) -> None:
+        cue = self._selected_cue()
+        if cue and self.engine.get_state(cue.id) in (CueState.RUNNING, CueState.PAUSED):
+            self.engine.pause_resume_cue(cue.id)
+            return
+        for cid in self.engine.active_cue_ids():
+            if self.engine.get_state(cid) in (CueState.RUNNING, CueState.PAUSED):
+                self.engine.pause_resume_cue(cid)
+                return
+        if cue:
+            self.engine.pause_resume_cue(cue.id)
+
+    def _cycle_follow_selected(self) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        cue = self._selected_cue()
+        if cue is None:
+            return
+        order = ["none", "auto_continue", "auto_follow"]
+        cur = cue.follow_mode if cue.follow_mode in order else "none"
+        nxt = order[(order.index(cur) + 1) % len(order)]
+        self.undo_stack.push(EditCueFieldCommand(self.cue_model, self.engine.show, cue.id, "follow_mode", cur, nxt))
+        self._cue_snapshots[cue.id] = copy.deepcopy(cue)
+        self._syncing_basics = True
+        try:
+            self.b_follow.setCurrentText(nxt)
+        finally:
+            self._syncing_basics = False
+        self.statusBar().showMessage(f"Follow Mode -> {nxt}", 2500)
+
+    def _on_engine_state_change(self, cue_id: str) -> None:
+        self.cue_model.refresh_cue(cue_id)
+
+    def _on_remote_layout_changed(self, layout: dict[str, Any]) -> None:
+        s = QSettings("QCue", "QCueLX")
+        s.setValue("web_remote/layout", json.dumps(layout))
+        s.sync()
+
+    def _preview_selected(self) -> None:
+        cue = self._selected_cue()
+        if cue:
+            self.engine.preview_cue(cue.id)
+
+    def _toggle_blackout(self) -> None:
+        active = self.engine.toggle_blackout()
+        self.blackout_btn.setChecked(active)
+
+    def _set_auto_number(self, enabled: bool) -> None:
+        self.engine.show.settings.auto_number_cues = bool(enabled)
+
+    def _set_show_locked(self, locked: bool) -> None:
+        self.engine.show.settings.show_locked = bool(locked)
+        self.cue_model.set_locked(locked)
+        self.cue_table.set_locked(locked)
+        self.light_inspector.set_locked(locked)
+        self.add_cue_btn.setEnabled(not locked)
+        self.group_sel_btn.setEnabled(not locked)
+
+    def _nudge_selected_row(self, delta: int) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        idx = self.cue_table.currentIndex()
+        if not idx.isValid():
+            return
+        from_row = idx.row()
+        to_row = max(0, min(self.cue_model.rowCount() - 1, from_row + delta))
+        if from_row != to_row:
+            self._on_move_cue_requested(from_row, to_row)
+
+    def _on_move_cue_requested(self, from_row: int, to_row: int) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        src_cue = self.cue_model.cue_at(from_row)
+        if src_cue is None:
+            return
+        show = self.engine.show
+        dst_cue = self.cue_model.cue_at(to_row)
+        prev_cue = self.cue_model.cue_at(to_row - 1) if to_row > 0 else None
+
+        target_gid: str | None = None
+        target_gpos = 0
+        target_show_idx = show.cue_index(dst_cue.id) if dst_cue is not None else len(show.cues)
+
+        # Only non-group cues can be dragged into a group
+        if not isinstance(src_cue, GroupCue):
+            dst_parent = show.parent_group_of(dst_cue.id) if dst_cue is not None else None
+            if dst_parent is not None:
+                # Dropping directly before a child of dst_parent -> insert right before that child
+                target_gid = dst_parent.id
+                target_gpos = dst_parent.children.index(dst_cue.id)
+            elif prev_cue is not None:
+                prev_parent = show.parent_group_of(prev_cue.id)
+                if isinstance(prev_cue, GroupCue) and prev_cue.expanded and prev_cue.children:
+                    # Dropping right beneath an expanded group header -> insert at top of group
+                    target_gid = prev_cue.id
+                    target_gpos = 0
+                elif prev_parent is not None and dst_cue is None:
+                    # Dropping at the very bottom right after a group's last child -> keep outside
+                    target_gid = None
+                elif prev_parent is not None and dst_cue is not None and show.parent_group_of(dst_cue.id) is prev_parent:
+                    target_gid = prev_parent.id
+                    target_gpos = prev_parent.children.index(dst_cue.id)
+
+        self.undo_stack.push(
+            ReorderCueCommand(
+                self.cue_model,
+                self.engine,
+                src_cue.id,
+                target_gid,
+                target_gpos,
+                target_show_idx,
+                self.cue_table,
+            )
+        )
+
+    def _on_drop_into_group(self, from_row: int, group_id: str) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        src_cue = self.cue_model.cue_at(from_row)
+        if src_cue is None or src_cue.id == group_id:
+            return
+        self.undo_stack.push(MoveIntoGroupCommand(self.cue_model, self.engine, src_cue.id, group_id))
+        row = self.cue_model.row_for_cue(src_cue.id)
+        if row >= 0:
+            self.cue_table.selectRow(row)
+
+    def _copy_web_remote_url(self, url: str) -> None:
+        if not url:
+            return
+        QApplication.clipboard().setText(url)
+        self.statusBar().showMessage(f"Copied {url} to clipboard", 2500)
+
+    def _restart_web_remote(self, port: int) -> None:
+        self.web_remote.stop()
+        self.web_remote.port = int(port)
+        try:
+            url = self.web_remote.start()
+            self.web_remote_url_label.setText(
+                f'Web Remote: <a href="{url}" style="color: #8ab4f8; text-decoration: none;">{url}</a>  Port:'
+            )
+            self.web_remote_url_label.setCursor(Qt.PointingHandCursor)
+        except OSError:
+            self.web_remote_url_label.setText(f"Web Remote: port {port} unavailable  Port:")
+            self.web_remote_url_label.setCursor(Qt.ArrowCursor)
+
+    def _on_web_remote_port_changed(self, port: int) -> None:
+        self.engine.show.settings.web_remote_port = int(port)
+        self._restart_web_remote(int(port))
+
+    def _add_selected_cues_to_cards(self) -> None:
+        cues = self._selected_cues()
+        if not cues:
+            return
+        added, notes = self.cards_inspector.add_cues_to_cards(cues)
+        if added > 0:
+            for c in cues:
+                self.cue_model.refresh_cue(c.id)
+            msg = f"Added {added} cue(s) to Cards."
+            if notes:
+                msg += f" ({', '.join(notes)})"
+            self.statusBar().showMessage(msg, 4000)
+        elif notes:
+            self.statusBar().showMessage(f"Could not add to Cards: {', '.join(notes)}.", 5000)
+
+    def _on_cards_modified(self) -> None:
+        if self._restoring_undo:
+            return
+        after = copy.deepcopy(self.engine.show.cards_grid)
+        before = getattr(self, "_cards_snapshot", after)
+        if before == after:
+            return
+        win = self
+
+        class _CardsGridCommand(QUndoCommand):
+            def __init__(self) -> None:
+                super().__init__("Edit Cards")
+
+            def _apply(self, state: dict[str, Any]) -> None:
+                win._restoring_undo = True
+                try:
+                    win.engine.show.cards_grid = copy.deepcopy(state)
+                    win._cards_snapshot = copy.deepcopy(state)
+                    win.cards_inspector.bind_show(win.engine.show)
+                finally:
+                    win._restoring_undo = False
+
+            def undo(self) -> None:
+                self._apply(before)
+
+            def redo(self) -> None:
+                self._apply(after)
+
+        self._cards_snapshot = copy.deepcopy(after)
+        self._schedule_preflight()
+        self.undo_stack.push(_CardsGridCommand())
+
+    def _trigger_card_cue(self, cue_id: str) -> None:
+        self.engine.trigger_out_of_band(cue_id, source="card")
+
+    def _on_group_modified(self) -> None:
+        self.cue_model.refresh_all()
+        c = self._selected_cue()
+        if isinstance(c, GroupCue):
+            self._commit_cue_inspector_undo(c, "Edit Group Cue")
+
+    def _toggle_group_expanded(self, group_id: str) -> None:
+        grp = self.engine.show.get_cue(group_id)
+        if isinstance(grp, GroupCue):
+            grp.expanded = not grp.expanded
+            self.cue_model.refresh_all()
+            row = self.cue_model.row_for_cue(grp.id)
+            if row >= 0:
+                self.cue_table.selectRow(row)
+            self.group_inspector.bind_cue(grp)
+
+    def _group_selected_cues(self, mode: str = GroupMode.TIMELINE.value) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        sel = self.cue_table.selectionModel()
+        rows = sorted({idx.row() for idx in sel.selectedRows()}) if sel else []
+        chosen: list[BaseCue] = []
+        for r in rows:
+            c = self.cue_model.cue_at(r)
+            if c is not None and not isinstance(c, GroupCue):
+                chosen.append(c)
+        if not chosen:
+            cur = self._selected_cue()
+            if cur is not None and not isinstance(cur, GroupCue):
+                chosen = [cur]
+
+        num = self.engine.show.next_cue_number()
+        u = self.engine.show.unique_cue_name
+        mode_tag = "Playlist" if mode == GroupMode.PLAYLIST.value else "Timeline"
+        grp = GroupCue(
+            number=num,
+            name=u(f"{mode_tag} Group {num or 'New'}"),
+            mode=mode,
+            children=[c.id for c in chosen],
+            expanded=True,
+        )
+        self.undo_stack.push(GroupCuesCommand(self.cue_model, self.engine, grp, [c.id for c in chosen]))
+
+        g_row = self.cue_model.row_for_cue(grp.id)
+        if g_row >= 0:
+            self.cue_table.selectRow(g_row)
+        self.engine.set_standby(grp.id)
+        self.group_inspector.bind_cue(grp)
+        self.inspector_tabs.setCurrentWidget(self.group_inspector)
+
+    def _ungroup_selected(self) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        cue = self._selected_cue()
+        if isinstance(cue, GroupCue):
+            self._ungroup_group_id(cue.id)
+        elif cue is not None:
+            parent = self.engine.show.parent_group_of(cue.id)
+            if parent is not None:
+                self._ungroup_group_id(parent.id)
+
+    def _ungroup_group_id(self, group_id: str) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        grp = self.engine.show.get_cue(group_id)
+        if isinstance(grp, GroupCue):
+            first_child_id = grp.children[0] if grp.children else None
+            self.undo_stack.push(UngroupCommand(self.cue_model, self.engine, group_id))
+            self.group_inspector.bind_cue(None)
+            if first_child_id:
+                r = self.cue_model.row_for_cue(first_child_id)
+                if r >= 0:
+                    self.cue_table.selectRow(r)
+
+    def _remove_selected_from_group(self) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        cue = self._selected_cue()
+        if cue is not None:
+            parent = self.engine.show.parent_group_of(cue.id)
+            if parent is not None:
+                parent.children = [cid for cid in parent.children if cid != cue.id]
+                self.cue_model.refresh_all()
+                self.group_inspector.bind_cue(parent)
+
+    def _on_retarget_cue(self, src_id: str, tgt_id: str) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        src = self.engine.show.get_cue(src_id)
+        tgt = self.engine.show.get_cue(tgt_id)
+        if src is None or tgt is None:
+            return
+        src.target_cue_id = tgt.id
+        self.cue_model.refresh_cue(src.id)
+        sel = self._selected_cue()
+        if sel is not None and sel.id == src.id:
+            self._sync_inspector_to_cue(src)
+        self.statusBar().showMessage(f"Targeted '{src.name}' → {tgt.number}: {tgt.name}", 3000)
+
+    def _copy_selected_cues(self) -> None:
+        from dataclasses import asdict
+
+        sel_rows = sorted({i.row() for i in self.cue_table.selectionModel().selectedRows()}) if self.cue_table.selectionModel() else []
+        cues = [self.cue_model.cue_at(r) for r in sel_rows]
+        self._copied_cues = [asdict(c) for c in cues if c is not None]
+        if self._copied_cues:
+            self.statusBar().showMessage(f"Copied {len(self._copied_cues)} cue(s)", 2000)
+
+    def _paste_copied_cues(self) -> None:
+        import copy
+        import uuid
+        from core.show_model import cue_from_dict
+
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        copied = getattr(self, "_copied_cues", [])
+        if not copied:
+            return
+        idx = self.cue_table.currentIndex()
+        insert_pos = (idx.row() + 1) if idx.isValid() else len(self.engine.show.cues)
+        for offset, raw in enumerate(copied):
+            d = copy.deepcopy(raw)
+            d["id"] = str(uuid.uuid4())
+            d["number"] = self.engine.show.next_cue_number()
+            d["name"] = self.engine.show.unique_cue_name(str(d.get("name", "Cue")))
+            new_cue = cue_from_dict(d)
+            self.undo_stack.push(InsertCueCommand(self.cue_model, self.engine, new_cue, insert_pos + offset))
+        self.statusBar().showMessage(f"Pasted {len(copied)} cue(s)", 2000)
+
+    def _add_cue(self, cue_type: str) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        sel = self._selected_cue()
+        num = self.engine.show.next_cue_number()
+        u = self.engine.show.unique_cue_name
+        builders = {
+            "light": lambda: LightCue(number=num, name=u(f"Light Cue {num or 'New'}")),
+            "chase": lambda: ChaseCue(number=num, name=u(f"Chase {num or 'New'}")),
+            "group": lambda: GroupCue(number=num, name=u(f"Group {num or 'New'}")),
+            "start": lambda: StartCue(number=num, name=u(f"Start Cue {num or 'New'}")),
+            "load": lambda: LoadCue(number=num, name=u(f"Load Cue {num or 'New'}")),
+            "stop": lambda: StopCue(number=num, name=u(f"Stop Cue {num or 'New'}")),
+            "goto": lambda: GotoCue(number=num, name=u(f"Goto Cue {num or 'New'}")),
+            "wait": lambda: WaitCue(number=num, name=u(f"Wait {num or 'New'}")),
+            "osc": lambda: OscCue(number=num, name=u(f"OSC {num or 'New'}")),
+            "memo": lambda: MemoCue(number=num, name=u(f"Memo {num or 'New'}")),
+        }
+        cue = builders.get(cue_type, lambda: MemoCue(number=num, name=u(f"Cue {num or 'New'}")))()
+        st = self.engine.show.settings
+        cue.follow_mode = st.default_follow_by_type.get(cue_type, st.default_follow_mode)
+        if isinstance(cue, LightCue):
+            cue.fade_time_ms = st.default_light_fade_ms
+        if cue_type in ("start", "load", "stop", "goto") and sel is not None:
+            cue.target_cue_id = sel.id
+        insert_idx = len(self.engine.show.cues)
+        self.undo_stack.push(InsertCueCommand(self.cue_model, self.engine, cue, insert_idx))
+        self.cue_table.selectRow(insert_idx)
+
+    def _delete_selected(self) -> None:
+        if self.engine.show.settings.show_locked:
+            return
+        sel = self.cue_table.selectionModel()
+        rows = sorted({idx.row() for idx in sel.selectedRows()}) if sel else []
+        cues: list[BaseCue] = []
+        for r in rows:
+            c = self.cue_model.cue_at(r)
+            if c is not None and c not in cues:
+                cues.append(c)
+        if not cues:
+            cur = self._selected_cue()
+            if cur is not None:
+                cues = [cur]
+        if not cues:
+            return
+
+        entries: list[tuple[BaseCue, int, list[str]]] = []
+        for c in cues:
+            idx = self.engine.show.cue_index(c.id)
+            gids = [
+                g.id
+                for g in self.engine.show.cues
+                if isinstance(g, GroupCue) and c.id in g.children
+            ]
+            if idx >= 0:
+                entries.append((c, idx, gids))
+        if entries:
+            self.undo_stack.push(DeleteCueCommand(self.cue_model, self.engine, entries))
+
+    def _jump_to_cue_dialog(self) -> None:
+        text, ok = QInputDialog.getText(self, "Jump to Cue", "Cue Number:")
+        if ok and text.strip():
+            cid = self.engine.jump_to_cue_number(text.strip())
+            if cid:
+                row = self.cue_model.row_for_cue(cid)
+                if row >= 0:
+                    self.cue_table.selectRow(row)
+
+    def _toggle_inspector_panel(self, hidden: bool) -> None:
+        self._inspector_frame.setVisible(not hidden)
+        self.toggle_inspector_btn.setText("▸ Inspector" if hidden else "▾ Inspector")
+
+    def _open_settings_dialog(self) -> None:
+        if getattr(self, "_settings_dlg", None) is None:
+            self._settings_dlg = ShowSettingsDialog(self.engine.show, self)
+
+            def _on_applied() -> None:
+                self.artnet.configure_from_show(self.engine.show)
+                self.auto_num_chk.setChecked(self.engine.show.settings.auto_number_cues)
+                sel = self._selected_cue()
+                if isinstance(sel, OscCue):
+                    self._sync_inspector_to_cue(sel)
+
+            self._settings_dlg.settings_applied.connect(_on_applied)
+            self._settings_dlg.settings_applied.connect(self._schedule_preflight)
+        self._settings_dlg.show()
+        self._settings_dlg.raise_()
+        self._settings_dlg.activateWindow()
+
+    def _schedule_preflight(self) -> None:
+        if hasattr(self, "_preflight_timer") and not self._preflight_timer.isActive():
+            self._preflight_timer.start()
+
+    def _run_passive_preflight(self) -> None:
+        if not hasattr(self, "preflight_status_btn"):
+            return
+        issues = run_preflight(self.engine.show)
+        err, warn, _info = summarize_issues(issues)
+        if err > 0 and warn > 0:
+            self.preflight_status_btn.setText(f"⚠ {err} err, {warn} warn")
+            color = "#f08080"
+        elif err > 0:
+            self.preflight_status_btn.setText(f"⚠ {err} error{'s' if err != 1 else ''}")
+            color = "#f08080"
+        elif warn > 0:
+            self.preflight_status_btn.setText(f"⚠ {warn} warning{'s' if warn != 1 else ''}")
+            color = "#e3b341"
+        else:
+            self.preflight_status_btn.setText("✓ All Systems OK")
+            color = "#7fb896"
+        self.preflight_status_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {color}; border: none; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { text-decoration: underline; }"
+        )
+
+    def _open_preflight_dialog(self) -> None:
+        issues = run_preflight(self.engine.show)
+        err, warn, info = summarize_issues(issues)
+        self._run_passive_preflight()
+        lines = [f"[{i.severity.upper()}] Cue {i.cue_number}: {i.message}" for i in issues]
+        body = "\n".join(lines) if lines else "All preflight checks passed."
+        QMessageBox.information(
+            self,
+            f"Pre-Show Preflight ({err} errors, {warn} warnings, {info} info)",
+            body,
+        )
+
+    def _pause_sidebar_all(self) -> None:
+        active_ids = self.engine.active_cue_ids()
+        if not active_ids:
+            return
+        running_ids = [cid for cid in active_ids if self.engine.get_runtime(cid).state == CueState.RUNNING]
+        if running_ids:
+            for cid in running_ids:
+                self.engine.pause_resume_cue(cid)
+        else:
+            for cid in active_ids:
+                if self.engine.get_runtime(cid).state == CueState.PAUSED:
+                    self.engine.pause_resume_cue(cid)
+
+    def _on_light_show_modified(self) -> None:
+        self._commit_patch_undo("Edit Light Patch")
+        c = self._selected_cue()
+        if isinstance(c, LightCue):
+            self.cue_model.refresh_cue(c.id)
+            self._commit_cue_inspector_undo(c, "Edit Light Cue")
+
+    def _on_record_light_cue(
+        self,
+        fixture_states: dict[str, Any],
+        fade_ms: int,
+        fade_curve: str,
+        custom_name: str = "",
+    ) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        num = self.engine.show.next_cue_number()
+        u = self.engine.show.unique_cue_name
+        cue_name = u(custom_name) if custom_name.strip() else u(f"Light Cue {num or 'New'}")
+        cue = LightCue(
+            number=num,
+            name=cue_name,
+            fade_time_ms=int(fade_ms),
+            fade_curve=str(fade_curve or "linear"),
+            duration_ms=int(fade_ms),
+            fixture_states=copy.deepcopy(fixture_states),
+        )
+        st = self.engine.show.settings
+        cue.follow_mode = st.default_follow_by_type.get("light", st.default_follow_mode)
+        sel = self._selected_cue()
+        insert_pos = len(self.engine.show.cues)
+        if sel is not None:
+            for i, c in enumerate(self.engine.show.cues):
+                if c.id == sel.id:
+                    insert_pos = i + 1
+                    break
+        self.undo_stack.push(InsertCueCommand(self.cue_model, self.engine, cue, insert_pos))
+        row = self.cue_model.row_for_cue(cue.id)
+        if row >= 0:
+            self.cue_table.selectRow(row)
+            self._sync_inspector_to_cue(cue)
+        self.statusBar().showMessage(f"Recorded Light Cue {cue.number or cue.name}", 2500)
+
+    def _on_update_light_cue(self, cue_obj: object) -> None:
+        if not isinstance(cue_obj, LightCue):
+            return
+        self.cue_model.refresh_cue(cue_obj.id)
+        self._commit_cue_inspector_undo(cue_obj, "Update Light Cue")
+        self.statusBar().showMessage(f"Updated Light Cue {cue_obj.number or cue_obj.name}", 2500)
+
+    def _on_record_chase_cue(
+        self,
+        steps: list[Any],
+        step_duration_ms: int,
+        crossfade_ms: int,
+        fade_curve: str,
+        custom_name: str = "",
+    ) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
+        num = self.engine.show.next_cue_number()
+        u = self.engine.show.unique_cue_name
+        cue_name = u(custom_name) if custom_name.strip() else u(f"Chase {num or 'New'}")
+        cue = ChaseCue(
+            number=num,
+            name=cue_name,
+            step_duration_ms=max(0, int(step_duration_ms)),
+            crossfade_ms=max(0, int(crossfade_ms)),
+            fade_curve=str(fade_curve or "linear"),
+            duration_ms=0,
+            steps=copy.deepcopy(list(steps)),
+        )
+        st = self.engine.show.settings
+        cue.follow_mode = st.default_follow_by_type.get("chase", st.default_follow_mode)
+        sel = self._selected_cue()
+        insert_pos = len(self.engine.show.cues)
+        if sel is not None:
+            for i, c in enumerate(self.engine.show.cues):
+                if c.id == sel.id:
+                    insert_pos = i + 1
+                    break
+        self.undo_stack.push(InsertCueCommand(self.cue_model, self.engine, cue, insert_pos))
+        row = self.cue_model.row_for_cue(cue.id)
+        if row >= 0:
+            self.cue_table.selectRow(row)
+            self._sync_inspector_to_cue(cue)
+        self.statusBar().showMessage(f"Recorded Chase Cue {cue.number or cue.name}", 2500)
+
+    def _on_update_chase_cue(self, cue_obj: object) -> None:
+        if not isinstance(cue_obj, ChaseCue):
+            return
+        self.cue_model.refresh_cue(cue_obj.id)
+        self._commit_cue_inspector_undo(cue_obj, "Update Chase Cue")
+        self.statusBar().showMessage(f"Updated Chase Cue {cue_obj.number or cue_obj.name}", 2500)
+
+    def _capture_patch_snapshot(self) -> dict[str, Any]:
+        s = self.engine.show
+        return {
+            "patch": copy.deepcopy(s.patch),
+            "fixture_groups": copy.deepcopy(s.fixture_groups),
+            "custom_profiles": copy.deepcopy(s.custom_profiles),
+            "surfaces": copy.deepcopy(s.surfaces),
+            "zones": copy.deepcopy(s.zones),
+            "chase_presets": copy.deepcopy(s.chase_presets),
+        }
+
+    def _commit_cue_inspector_undo(self, cue: BaseCue, label: str = "Edit Inspector") -> None:
+        if self._restoring_undo:
+            return
+        before = self._cue_snapshots.get(cue.id)
+        after = copy.deepcopy(cue)
+        if before is None:
+            self._cue_snapshots[cue.id] = after
+            return
+        if before != after:
+            self._cue_snapshots[cue.id] = after
+            self.undo_stack.push(CueSnapshotCommand(self, cue.id, before, after, label))
+
+    def _commit_patch_undo(self, label: str = "Edit Patch") -> None:
+        if self._restoring_undo:
+            return
+        before = self._patch_snapshot
+        after = self._capture_patch_snapshot()
+        if not before:
+            self._patch_snapshot = after
+            return
+        if before != after:
+            self._patch_snapshot = after
+            self.undo_stack.push(ShowPatchSnapshotCommand(self, before, after, label))
+
+    def _on_tick(self) -> None:
+        self.osc_midi.drain_into_engine(self.engine)
+        self.engine.tick()
+        self.cue_model.refresh_status_column()
+        self._refresh_active_sidebar()
+
+        if self.artnet.last_error:
+            self.artnet_led.setText("● Art-Net ERR")
+            self.artnet_led.setStyleSheet("color: #FF3B30; font-weight: 700;")
+        else:
+            self.artnet_led.setText(f"● 40Hz Art-Net ({self.artnet.packets_sent})")
+            self.artnet_led.setStyleSheet("color: #50C878; font-weight: 700;")
+
+    def _refresh_active_sidebar(self) -> None:
+        active_ids = list(self.engine.active_cue_ids())
+        now = self.engine._clock_ns()
+
+        def _fmt_timer(ms: int) -> str:
+            sec = max(0, int(ms)) // 1000
+            m, s = divmod(sec, 60)
+            return f"{m:02d}:{s:02d}"
+
+        existing_ids = [
+            self.active_list.item(i).data(Qt.UserRole)
+            for i in range(self.active_list.count())
+        ]
+        if existing_ids != active_ids:
+            cur_item = self.active_list.currentItem()
+            selected_cid = cur_item.data(Qt.UserRole) if cur_item is not None else None
+            self.active_list.clear()
+            for cid in active_ids:
+                cue = self.engine.show.get_cue(cid)
+                if not cue:
+                    continue
+                item = QListWidgetItem()
+                item.setData(Qt.UserRole, cid)
+                row_w = QWidget()
+                row_l = QHBoxLayout(row_w)
+                row_l.setContentsMargins(6, 2, 4, 2)
+                row_l.setSpacing(6)
+                lbl = QLabel()
+                lbl.setObjectName("activeCueLabel")
+                lbl.setStyleSheet("color: #e8eaed; background: transparent; border: none;")
+                stop_x = QPushButton("×")
+                stop_x.setFixedSize(20, 20)
+                stop_x.setCursor(Qt.PointingHandCursor)
+                stop_x.setToolTip(f"Stop {cue.name}")
+                stop_x.setStyleSheet(
+                    "QPushButton { background: transparent; color: #9aa0a6; border: none; "
+                    "border-radius: 3px; font-weight: 700; font-size: 13px; padding: 0px; }"
+                    "QPushButton:hover { background: #6b2424; color: #ffffff; }"
+                )
+                stop_x.clicked.connect(lambda _c=False, c=cid: self.engine.fade_stop_cue(c))
+                row_l.addWidget(lbl, 1)
+                row_l.addWidget(stop_x, 0)
+                item.setSizeHint(row_w.sizeHint())
+                self.active_list.addItem(item)
+                self.active_list.setItemWidget(item, row_w)
+                if selected_cid and cid == selected_cid:
+                    self.active_list.setCurrentItem(item)
+
+        has_running = False
+        has_paused = False
+        for i in range(self.active_list.count()):
+            item = self.active_list.item(i)
+            cid = item.data(Qt.UserRole)
+            cue = self.engine.show.get_cue(cid)
+            rt = self.engine.get_runtime(cid)
+            if not cue:
+                continue
+            if rt.state == CueState.RUNNING:
+                has_running = True
+            elif rt.state == CueState.PAUSED:
+                has_paused = True
+            num = f"{cue.number} " if cue.number else ""
+            name = cue.name or ""
+            short_name = (name[:14] + "…") if len(name) > 15 else name
+            el_ms = int(rt.elapsed_ms(now))
+            eff_dur = effective_cue_duration_ms(cue)
+            rem_txt = f"-{_fmt_timer(max(0, eff_dur - el_ms))}" if eff_dur > 0 else "-∞"
+            item.setToolTip(f"{num}{cue.name} [{rt.state.value}]")
+            row_w = self.active_list.itemWidget(item)
+            if row_w is not None:
+                lbl = row_w.findChild(QLabel, "activeCueLabel")
+                if lbl is not None:
+                    lbl.setText(f"{num}{short_name}  {_fmt_timer(el_ms)} / {rem_txt}")
+
+        if has_running:
+            self.sb_pause_btn.setText("Pause All")
+        elif has_paused:
+            self.sb_pause_btn.setText("Resume All")
+        else:
+            self.sb_pause_btn.setText("Pause / Resume All")
+
+        debounce_ms = max(0, int(getattr(self.engine.show.settings, "go_debounce_ms", 0) or 0))
+        deb_rem_ms = 0.0
+        if debounce_ms > 0 and getattr(self.engine, "_last_go_ns", 0):
+            el = (now - self.engine._last_go_ns) / 1_000_000.0
+            if 0.0 <= el < debounce_ms:
+                deb_rem_ms = debounce_ms - el
+        if deb_rem_ms > 0.0:
+            if not getattr(self, "_go_safety_shown", False):
+                self._go_safety_shown = True
+                self.go_btn.setStyleSheet(
+                    "background-color: #5c4a1e; border: 1px solid #e3b341; color: #ffe082; font-weight: 700;"
+                )
+            self.go_btn.setText(f"Safety On\n({deb_rem_ms / 1000.0:.1f}s)")
+        elif getattr(self, "_go_safety_shown", False):
+            self._go_safety_shown = False
+            self.go_btn.setStyleSheet("")
+            self.go_btn.setText("GO\n[Space]")
+
+    def _show_notice(self, message: str) -> None:
+        self.statusBar().showMessage(message, 4000)
+
+    def _update_window_title(self) -> None:
+        if self._show_path is not None:
+            sname = self.engine.show.show_name
+            label = self._show_path.stem if sname in ("", "Untitled Show") else sname
+            self.setWindowTitle(f"QCue LX — {label} ({self._show_path.name})")
+        else:
+            self.setWindowTitle("QCue LX — Lighting Control")
+
+    def _open_saved_shows_manager(self) -> None:
+        dlg = SavedShowsDialog(self)
+        if dlg.exec() == QDialog.Accepted:
+            if dlg.selected_path is not None and dlg.selected_path.exists():
+                self._show_path = dlg.selected_path
+                _remember_recent_show(self._show_path)
+                self.engine.set_show(load_show(self._show_path), project_root=self._show_path.parent)
+                self._bind_show_to_ui()
+            elif dlg.create_new:
+                self._show_path = None
+                self.engine.set_show(create_default_show(), project_root=None)
+                self._bind_show_to_ui()
+
+    def save_current_show(self) -> None:
+        if self._show_path is None:
+            self._save_show_as_dialog()
+            return
+        save_show(self.engine.show, self._show_path)
+        _remember_recent_show(self._show_path)
+        self._saved_snapshot = self._serialize_show_snapshot()
+        self._update_window_title()
+        self.statusBar().showMessage(f"Saved {self._show_path.name}", 3000)
+
+    def _save_show_as_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save ShowCue Project", "", "ShowCue (*.cueshow)")
+        if path:
+            if not path.endswith(".cueshow"):
+                path += ".cueshow"
+            self._show_path = Path(path)
+            self.save_current_show()
+
+    def _open_show_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Open ShowCue Project", "", "ShowCue (*.cueshow)")
+        if path:
+            self._show_path = Path(path)
+            _remember_recent_show(self._show_path)
+            self.engine.set_show(load_show(self._show_path), project_root=self._show_path.parent)
+            self._bind_show_to_ui()
+
+    def _on_undo_index_changed(self, _idx: int) -> None:
+        if self._restoring_undo:
+            return
+        self._schedule_preflight()
+        self._actions_since_autosave += 1
+        if self._actions_since_autosave >= self.AUTOSAVE_ACTION_INTERVAL:
+            self._actions_since_autosave = 0
+            self._run_autosave()
+
+    def _run_autosave(self) -> None:
+        target = autosave_path(self._show_path) if self._show_path is not None else (Path.home() / ".qcue_untitled.cueshow.autosave")
+        save_show(self.engine.show, target)
+        self.statusBar().showMessage(f"Autosaved ({self.AUTOSAVE_ACTION_INTERVAL} actions)", 2500)
+
+    def _serialize_show_snapshot(self) -> str:
+        import json
+        from core.show_model import show_to_dict
+
+        return json.dumps(show_to_dict(self.engine.show), sort_keys=True)
+
+    def _has_unsaved_changes(self) -> bool:
+        saved = getattr(self, "_saved_snapshot", None)
+        if not saved:
+            return False
+        return self._serialize_show_snapshot() != saved
+
+    def closeEvent(self, event) -> None:
+        app = QApplication.instance()
+        is_offscreen = app is not None and app.platformName() == "offscreen"
+        has_unsaved = (not is_offscreen) and self._has_unsaved_changes()
+        has_lights = (not is_offscreen) and self.artnet.has_nonzero_channels(ignore_pan_tilt=True)
+
+        if has_unsaved or has_lights:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Exit QCue")
+            dlg.setMinimumWidth(360)
+            vlay = QVBoxLayout(dlg)
+
+            if has_unsaved:
+                lbl_unsaved = QLabel("<b>You have unsaved changes.</b>")
+                vlay.addWidget(lbl_unsaved)
+
+            zero_chk: QCheckBox | None = None
+            keep_pt_chk: QCheckBox | None = None
+            if has_lights:
+                if has_unsaved:
+                    vlay.addSpacing(8)
+                lbl_lights = QLabel("<b>One or more lighting channels are still active (non-zero).</b>")
+                vlay.addWidget(lbl_lights)
+                zero_chk = QCheckBox("Zero out all lights before exiting")
+                zero_chk.setChecked(True)
+                keep_pt_chk = QCheckBox("Keep Pan/Tilt positions (ignore Pan/Tilt channels)")
+                keep_pt_chk.setChecked(True)
+                zero_chk.toggled.connect(keep_pt_chk.setEnabled)
+                vlay.addWidget(zero_chk)
+                vlay.addWidget(keep_pt_chk)
+
+            vlay.addSpacing(10)
+            btn_row = QHBoxLayout()
+            btn_row.addStretch(1)
+            action = {"result": "cancel"}
+
+            cancel_btn = QPushButton("Cancel")
+            cancel_btn.clicked.connect(dlg.reject)
+            btn_row.addWidget(cancel_btn)
+
+            if has_unsaved:
+                discard_btn = QPushButton("Exit Without Saving")
+                discard_btn.clicked.connect(lambda: (action.__setitem__("result", "discard"), dlg.accept()))
+                save_btn = QPushButton("Save && Exit")
+                save_btn.setDefault(True)
+                save_btn.clicked.connect(lambda: (action.__setitem__("result", "save"), dlg.accept()))
+                btn_row.addWidget(discard_btn)
+                btn_row.addWidget(save_btn)
+            else:
+                exit_btn = QPushButton("Exit")
+                exit_btn.setDefault(True)
+                exit_btn.clicked.connect(lambda: (action.__setitem__("result", "exit"), dlg.accept()))
+                btn_row.addWidget(exit_btn)
+
+            vlay.addLayout(btn_row)
+            if dlg.exec() != QDialog.Accepted or action["result"] == "cancel":
+                event.ignore()
+                return
+
+            if action["result"] == "save":
+                self.save_current_show()
+                if self._has_unsaved_changes():
+                    event.ignore()
+                    return
+
+            if zero_chk is not None and zero_chk.isChecked():
+                keep_pt = keep_pt_chk.isChecked() if keep_pt_chk is not None else True
+                self.artnet.zero_all_lights(ignore_pan_tilt=keep_pt)
+
+        if hasattr(self, "web_remote") and self.web_remote is not None:
+            self.web_remote.stop()
+        self.osc_midi.stop()
+        self.artnet.stop()
+        super().closeEvent(event)

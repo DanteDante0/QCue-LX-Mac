@@ -1,0 +1,43 @@
+# QCue LX
+
+**QCue LX** is the lightweight, lights-only macOS edition of QCue focused on **40 Hz Art-Net DMX lighting**, **Chases**, **Cue Sequencing**, **OSC/MIDI Show Control**, **Trigger Cards**, and a **Local-Network Web Remote** — without audio, video, GStreamer, FFmpeg, or OpenGL dependencies.
+
+## Show File Interoperability (`.cueshow`)
+
+- QCue LX uses the exact same `.cueshow` JSON schema as full QCue.
+- Opening a **QCue LX** `.cueshow` in full **QCue** works out of the box so you can add audio/video cues on top of an existing lighting show.
+- Opening a full **QCue** `.cueshow` in **QCue LX** automatically omits non-lighting cue types (`audio`, `video`, `image`, `text`, `fade`, `devamp`) and shows a status-bar notice (use **Save As** to avoid overwriting the original multimedia show).
+- Preferences (`QSettings("QCue", "QCueLX")`), bundle name (`QCue LX.app`), and default Web Remote port (**`7774`**) are isolated so both apps can run cleanly on the same Mac.
+
+## Features
+
+- **40 Hz Art-Net DMX Lighting**:
+  - Bundled library of **29 fixture profiles** (`fixtures/profiles.json`) covering mainstream LED pars, bars, bi-color panels, blinders, strobes, hazers, and moving heads (wash/spot/beam), with a **searchable profile picker** (recently used profiles pinned to the top) and **Edit / Save as New Profile** editor.
+  - Clean empty patch on new shows with a proactive **`Load patch from show:`** bar to import fixtures, groups, and custom profiles from existing `.cueshow` files; plus CSV/JSON patch export/import.
+  - Smart DMX **auto-addressing**, **batch fixture patching** (`×1`–`×64`), narrower universe/address fields, and `Enter` in **Fixture Label** triggers **`+ Add Fixture`**.
+  - HSV color wheel with **21-slot (3×7) persistent favorite colors**, expanded full-width dimmer/RGBWAUV/extra channel sliders with non-elided labels, and a 16-bit pan/tilt **2D Stage Pad** with editable `Pan`/`Tilt` spinboxes, boot-recalled **`Home`**, **`Invert H` / `Invert V`** toggles, and moving head presets.
+  - Triggering any `LightCue` or `ChaseCue` clears stale live inspector overrides so programmed cues transition smoothly.
+- **Chase Library & Effects**: Step builder, persistent `ChasePreset` library, `0 ms` nonstop crossfades, live **`▶ Preview Chase`**, and quick **`+ Chase Step`**.
+- **OSC & MIDI Show Control**: Offline library (`core/osc_profiles.json`) with **21 mainstream sound/lighting/VJ console presets**, filtered templates, live dB/% → argument slider, `● Record New Cue`, and incoming OSC/MIDI triggers.
+- **Cards Inspector & Web Remote (`http://<local-ip>:7774`)**:
+  - Up to **8×6 responsive trigger cards**, right-click **`Add to Card(s)`** from the cuelist (auto-assigns `C1`, `C2`, … numbers), **`Clear All`** with confirmation, and full undo/redo.
+  - Browser Web Remote on port **`7774`** with **Cue List** + **Cards**, **drag-to-reorder panels** (`⠿` left handle) persisted across restarts, live timers, per-cue `×` fade-out stop buttons, hotkeys (`Space` / `P` / `Esc`), and disconnect guard.
+- **Show Safety & Exit Prompt**: Single-row `GO`/`STOP` toolbar with debounce countdown (`Safety On`), Show Lock (`Cmd+L`), Audition mode, Preflight checker, and combined **Exit QCue** prompt (Save/Discard + optional **Zero out all lights** with **Keep Pan/Tilt positions**).
+
+## Quick Start (macOS 12+ Intel / Apple Silicon)
+
+1. Double-click **`Start QCue LX.command`** (or run `./scripts/setup_mac.sh` then `./scripts/start_mac.sh`).
+2. If blocked by Gatekeeper on first run, run:
+   ```bash
+   xattr -cr "Start QCue LX.command" "Build QCue LX.command" scripts/*.sh && chmod +x "Start QCue LX.command" "Build QCue LX.command" scripts/*.sh
+   ```
+
+## Building `QCue LX.app`
+
+Double-click **`Build QCue LX.command`** (or run `./scripts/build_mac_app.sh`) to produce standalone `dist/QCue LX.app`.
+
+## Running Tests
+
+```bash
+.venv/bin/python3 -m unittest tests/test_artnet.py tests/test_engine.py tests/test_show_model.py tests/test_custom_fixtures_and_groups.py tests/test_preflight_and_ui.py tests/test_cuelist_rules_and_reorder.py tests/test_grouping_timeline_playlist.py -v
+```

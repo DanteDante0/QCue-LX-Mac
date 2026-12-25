@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""QCue LX application entry point (Art-Net lighting & OSC control)."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+import traceback
+
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+
+def read_version() -> str:
+    """Read semantic version from VERSION file."""
+    ver_file = Path(__file__).resolve().parent / "VERSION"
+    if ver_file.exists():
+        return ver_file.read_text(encoding="utf-8").strip()
+    return "0.1.0"
+
+
+def install_excepthook() -> None:
+    """Install crash-safe exception hook so live shows surface errors cleanly."""
+
+    def _hook(exc_type, exc_value, exc_tb) -> None:
+        formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        sys.stderr.write(formatted)
+        app = QApplication.instance()
+        if app is not None:
+            QMessageBox.critical(None, "QCue LX Error", formatted)
+
+    sys.excepthook = _hook
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="QCue LX Lighting Control System")
+    parser.add_argument("--show", type=str, default=None, help="Path to .cueshow project file")
+    parser.add_argument("--safe-mode", action="store_true", help="Disable hardware sockets")
+    parser.add_argument("--version", action="store_true", help="Print QCue LX version and exit")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.version:
+        print(f"QCue LX {read_version()}")
+        return 0
+
+    app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
+    app.setApplicationName("QCue LX")
+    app.setApplicationVersion(read_version())
+    from ui.theme import BOOTH_QSS
+    app.setStyleSheet(BOOTH_QSS)
+    install_excepthook()
+
+    from ui.main_window import SavedShowsDialog, ShowCueMainWindow
+
+    show_path = args.show
+    if show_path is None:
+        dlg = SavedShowsDialog()
+        if dlg.exec() == SavedShowsDialog.Accepted and dlg.selected_path is not None:
+            show_path = str(dlg.selected_path)
+
+    win = ShowCueMainWindow(show_path=show_path, safe_mode=args.safe_mode)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

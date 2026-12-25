@@ -1,0 +1,372 @@
+{
+  "schema_version": "1.0",
+  "show_name": "New QCue LX Production",
+  "settings": {
+    "artnet_interface_ip": "0.0.0.0",
+    "artnet_subnet_mask": "255.255.255.0",
+    "panic_fade_ms": 1500,
+    "show_locked": false,
+    "auto_number_cues": true,
+    "go_debounce_ms": 500,
+    "autosave_interval_s": 60,
+    "default_fade_ms": 1500,
+    "default_fade_curve": "s_curve",
+    "default_fade_audio_db": -60.0,
+    "default_fade_video_opacity": 0.0,
+    "default_fade_stop": false,
+    "default_audio_gain_db": 0.0,
+    "default_audio_fade_in_ms": 0,
+    "default_audio_fade_out_ms": 0,
+    "default_follow_mode": "none",
+    "default_follow_by_type": {},
+    "osc_patches": {
+      "Main": {
+        "host": "127.0.0.1",
+        "port": 53000
+      }
+    },
+    "default_light_fade_ms": 1000,
+    "artnet_targets": {
+      "0": "192.168.0.123"
+    },
+    "audition_audio_device": "default",
+    "audition_video_display": -1,
+    "audio_buses": {
+      "Main L/R": "default"
+    },
+    "audio_bus_delays": {},
+    "global_video_transform": {
+      "scale_x": 1.0,
+      "scale_y": 1.0,
+      "rotation_deg": 0.0,
+      "flip_h": false,
+      "flip_v": false,
+      "crop_top": 0.0,
+      "crop_bottom": 0.0,
+      "crop_left": 0.0,
+      "crop_right": 0.0,
+      "translate_x": 0.0,
+      "translate_y": 0.0
+    },
+    "global_color_fx": {
+      "bw": false,
+      "sepia": false,
+      "invert": false,
+      "colorize": false,
+      "colorize_color": "#FF9900",
+      "brightness": 0.0,
+      "contrast": 1.0,
+      "gamma": 1.0,
+      "gain": 1.0,
+      "bw_blend": 1.0,
+      "sepia_blend": 1.0,
+      "invert_blend": 1.0,
+      "colorize_blend": 1.0
+    },
+    "favorite_colors": [],
+    "web_remote_port": 7774
+  },
+  "surfaces": [
+    {
+      "id": "s-main-scrim",
+      "name": "Main Upstage Scrim",
+      "display_index": 1,
+      "grid_rows": 2,
+      "grid_cols": 2,
+      "control_points": [
+        [
+          {
+            "x": 0.0,
+            "y": 0.0,
+            "u": 0.0,
+            "v": 0.0
+          },
+          {
+            "x": 1.0,
+            "y": 0.0,
+            "u": 1.0,
+            "v": 0.0
+          }
+        ],
+        [
+          {
+            "x": 0.0,
+            "y": 1.0,
+            "u": 0.0,
+            "v": 1.0
+          },
+          {
+            "x": 1.0,
+            "y": 1.0,
+            "u": 1.0,
+            "v": 1.0
+          }
+        ]
+      ],
+      "edge_blend": {
+        "left": 0.0,
+        "right": 0.0,
+        "top": 0.0,
+        "bottom": 0.0
+      },
+      "vignette": {
+        "enabled": false,
+        "style": "linear_sides",
+        "size": 0.9,
+        "width_scale": 1.0,
+        "height_scale": 1.0,
+        "sides": {
+          "left": 0.15,
+          "right": 0.15,
+          "top": 0.15,
+          "bottom": 0.15
+        },
+        "depth": 1.0,
+        "softness": 0.2
+      }
+    }
+  ],
+  "patch": [
+    {
+      "channel_num": 1,
+      "label": "Fixture 1",
+      "profile_id": "tester_15ch",
+      "universe": 0,
+      "dmx_address": 50
+    }
+  ],
+  "zones": [
+    {
+      "id": "zone-cs",
+      "name": "Center Stage",
+      "pan_16bit": 32768,
+      "tilt_16bit": 16384
+    },
+    {
+      "id": "zone-podium",
+      "name": "Podium",
+      "pan_16bit": 45000,
+      "tilt_16bit": 22000
+    },
+    {
+      "id": "zone-back",
+      "name": "Back Wall",
+      "pan_16bit": 32768,
+      "tilt_16bit": 8192
+    }
+  ],
+  "fixture_groups": [
+    {
+      "id": "grp-fe4772",
+      "name": "tests",
+      "channel_nums": [
+        1
+      ]
+    }
+  ],
+  "chase_presets": [],
+  "custom_profiles": [
+    {
+      "id": "chauvet_rogue_r2x_wash_15ch",
+      "name": "Chauvet Rogue R2X Wash (15ch)",
+      "footprint": 15,
+      "virtual_dimmer": false,
+      "channels": [
+        {
+          "offset": 0,
+          "role": "pan_coarse",
+          "label": "Pan Coarse",
+          "default": 128
+        },
+        {
+          "offset": 1,
+          "role": "pan_fine",
+          "label": "Pan Fine",
+          "default": 0
+        },
+        {
+          "offset": 2,
+          "role": "tilt_coarse",
+          "label": "Tilt Coarse",
+          "default": 128
+        },
+        {
+          "offset": 3,
+          "role": "tilt_fine",
+          "label": "Tilt Fine",
+          "default": 0
+        },
+        {
+          "offset": 4,
+          "role": "raw",
+          "label": "PT Speed",
+          "default": 0
+        },
+        {
+          "offset": 5,
+          "role": "dimmer",
+          "label": "Dimmer",
+          "default": 0
+        },
+        {
+          "offset": 6,
+          "role": "shutter",
+          "label": "Strobe",
+          "default": 0
+        },
+        {
+          "offset": 7,
+          "role": "red",
+          "label": "Red",
+          "default": 0
+        },
+        {
+          "offset": 8,
+          "role": "green",
+          "label": "Green",
+          "default": 0
+        },
+        {
+          "offset": 9,
+          "role": "blue",
+          "label": "Blue",
+          "default": 0
+        },
+        {
+          "offset": 10,
+          "role": "white",
+          "label": "White",
+          "default": 0
+        },
+        {
+          "offset": 11,
+          "role": "color_macro",
+          "label": "Color Temp",
+          "default": 0
+        },
+        {
+          "offset": 12,
+          "role": "color_macro",
+          "label": "Clr Macro",
+          "default": 0
+        },
+        {
+          "offset": 13,
+          "role": "zoom",
+          "label": "Zoom",
+          "default": 0
+        },
+        {
+          "offset": 14,
+          "role": "control_reset",
+          "label": "Control",
+          "default": 0
+        }
+      ]
+    },
+    {
+      "id": "tester_15ch",
+      "name": "tester (15ch)",
+      "footprint": 15,
+      "virtual_dimmer": false,
+      "channels": [
+        {
+          "offset": 0,
+          "role": "pan_coarse",
+          "label": "Pan Coarse",
+          "default": 128
+        },
+        {
+          "offset": 1,
+          "role": "pan_fine",
+          "label": "Pan Fine",
+          "default": 0
+        },
+        {
+          "offset": 2,
+          "role": "tilt_coarse",
+          "label": "Tilt Coarse",
+          "default": 128
+        },
+        {
+          "offset": 3,
+          "role": "tilt_fine",
+          "label": "Tilt Fine",
+          "default": 0
+        },
+        {
+          "offset": 4,
+          "role": "raw",
+          "label": "PT Speed",
+          "default": 0
+        },
+        {
+          "offset": 5,
+          "role": "dimmer",
+          "label": "Dimmer",
+          "default": 0
+        },
+        {
+          "offset": 6,
+          "role": "shutter",
+          "label": "Shutter/Strobe",
+          "default": 0
+        },
+        {
+          "offset": 7,
+          "role": "red",
+          "label": "Red",
+          "default": 0
+        },
+        {
+          "offset": 8,
+          "role": "green",
+          "label": "Green",
+          "default": 0
+        },
+        {
+          "offset": 9,
+          "role": "blue",
+          "label": "Blue",
+          "default": 0
+        },
+        {
+          "offset": 10,
+          "role": "white",
+          "label": "White",
+          "default": 0
+        },
+        {
+          "offset": 11,
+          "role": "color_macro",
+          "label": "Color Temp",
+          "default": 0
+        },
+        {
+          "offset": 12,
+          "role": "color_macro",
+          "label": "Color Macro",
+          "default": 0
+        },
+        {
+          "offset": 13,
+          "role": "zoom",
+          "label": "Zoom",
+          "default": 0
+        },
+        {
+          "offset": 14,
+          "role": "control_reset",
+          "label": "Control",
+          "default": 0
+        }
+      ]
+    }
+  ],
+  "cards_grid": {
+    "rows": 3,
+    "cols": 4,
+    "slots": []
+  },
+  "cues": []
+}
