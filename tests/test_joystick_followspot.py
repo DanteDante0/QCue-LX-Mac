@@ -222,6 +222,10 @@ class JoystickFollowspotTests(unittest.TestCase):
 
         profs = load_joystick_profiles()
         self.assertGreaterEqual(len(profs), 3)
+        for p in profs:
+            if p["id"] in ("xbox_followspot_std", "dualsense_followspot", "compact_spot_preset"):
+                assigned = [m["action"] for m in p.get("mappings", []) if m.get("action")]
+                self.assertEqual(assigned, ["joystick_override"])
 
         app = QApplication.instance() or QApplication([])
         win = ShowCueMainWindow(safe_mode=True, start_artnet=False)
@@ -587,5 +591,17 @@ class JoystickFollowspotTests(unittest.TestCase):
         self.assertFalse(ws_by_id["auto-a"]["is_web_remote"])
         self.assertTrue(ws_by_id["auto-w"]["is_web_remote"])
         self.assertFalse(ws_by_id["auto-l"]["is_web_remote"])
+
+        # Verify + Add Mapping creates a blank unassigned row (no auto-assigned PT Speed/Dimmer)
+        win.joystick.configure_from_show(win.engine.show)
+        jp._refresh_slot_combo()
+        jp.slot_combo.setCurrentIndex(0)
+        jp._sync_slot_to_ui()
+        prev_cnt = jp.map_table.rowCount()
+        jp._add_mapping_row()
+        self.assertEqual(jp.map_table.rowCount(), prev_cnt + 1)
+        new_row = jp.map_table.rowCount() - 1
+        self.assertEqual(win.engine.show.joystick_slots[0]["mappings"][new_row]["action"], "")
+        self.assertEqual(jp.map_table.cellWidget(new_row, 1).currentText(), "(None / Unassigned)")
 
         win.close()
