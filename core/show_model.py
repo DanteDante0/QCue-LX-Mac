@@ -323,6 +323,7 @@ class LightCue(BaseCue):
     duration_ms: int = 2500
     fade_time_ms: int = 2500
     fade_curve: str = FadeCurve.LINEAR.value
+    joystick_armed: bool = False
     fixture_states: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -609,6 +610,7 @@ class Show:
     cards_grid: dict[str, Any] = field(
         default_factory=lambda: {"rows": 3, "cols": 4, "slots": []}
     )
+    joystick_slots: list[dict[str, Any]] = field(default_factory=list)
     cues: list[BaseCue] = field(default_factory=list)
 
     def get_cue(self, cue_id: str | None) -> BaseCue | None:
@@ -716,6 +718,8 @@ def cue_from_dict(data: dict[str, Any]) -> BaseCue:
     valid_fields = {f_name for f_name in cls.__dataclass_fields__}
     filtered = {k: v for k, v in data.items() if k in valid_fields}
     filtered["type"] = cue_type if cue_type in CUE_CLASS_BY_TYPE else "memo"
+    if cls is LightCue and "joystick_armed" not in filtered and data.get("joystick_mode") == "arm":
+        filtered["joystick_armed"] = True
     return cls(**filtered)
 
 
@@ -764,6 +768,8 @@ def show_from_dict(data: dict[str, Any]) -> Show:
         if isinstance(raw_cards, dict)
         else {"rows": 3, "cols": 4, "slots": []}
     )
+    raw_joystick = data.get("joystick_slots")
+    joystick_slots = [dict(s) for s in raw_joystick if isinstance(s, dict)] if isinstance(raw_joystick, list) else []
 
     raw_cues = data.get("cues") or []
     cues: list[BaseCue] = []
@@ -791,6 +797,7 @@ def show_from_dict(data: dict[str, Any]) -> Show:
         chase_presets=chase_presets,
         custom_profiles=custom_profiles,
         cards_grid=cards_grid,
+        joystick_slots=joystick_slots,
         cues=cues,
     )
     show._skipped_cue_types = skipped_types  # transient notice for multimedia shows opened in LX
