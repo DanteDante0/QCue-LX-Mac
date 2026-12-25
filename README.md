@@ -23,13 +23,18 @@
   - Bundled library of **29 fixture profiles** (`fixtures/profiles.json`) covering mainstream LED pars, bars, bi-color panels, blinders, strobes, hazers, and moving heads (wash/spot/beam), with a **searchable profile picker** (recently used profiles pinned to the top) and **Edit / Save as New Profile** editor.
   - Clean empty patch on new shows with a proactive **`Load patch from show:`** bar to import fixtures, groups, and custom profiles from existing `.cueshow` files; plus CSV/JSON patch export/import.
   - Smart DMX **auto-addressing**, **batch fixture patching** (`×1`–`×64`), narrower universe/address fields, and `Enter` in **Fixture Label** triggers **`+ Add Fixture`**.
-  - HSV color wheel with **21-slot (3×7) persistent favorite colors**, expanded full-width dimmer/RGBWAUV/extra channel sliders with non-elided labels, and a 16-bit pan/tilt **2D Stage Pad** with editable `Pan`/`Tilt` spinboxes, boot-recalled **`Home`**, **`Invert H` / `Invert V`** toggles, and moving head presets.
+  - HSV color wheel with **21-slot (3×7) persistent favorite colors** (right-click a swatch to add it as a Joystick color preset), expanded full-width dimmer/RGBWAUV/extra channel sliders with non-elided clickable labels (extract parameter & value into Joystick mappings), **`Match Color`** compact toggle, and a 16-bit pan/tilt **2D Stage Pad** with editable `Pan`/`Tilt` spinboxes, boot-recalled **`Home`**, and **`Invert H` / `Invert V` / `Joystick`** toggle buttons.
   - Triggering any `LightCue` or `ChaseCue` clears stale live inspector overrides so programmed cues transition smoothly.
+- **Followspot / Joystick Control (`Lighting → Joystick`)**:
+  - Multi-slot controller support via `pygame-ce` (USB/Bluetooth Xbox, DualSense, etc.) with bundled profiles (`fixtures/joystick_profiles.json`), **Auto-Link** to moving heads, calibration (`Travel Speed`, mandatory `Ease In/Out`, `Deadzone`, `Curve`, soft Pan/Tilt limits), and auto-detecting `[0, 1]` / `[-1, 1]` analog trigger dimmer control.
+  - **Explicit input isolation** per slot: `Unassigned (None)`, `Web Remote Only`, or a specific local controller (preventing accidental overlap or cross-talk across spots).
+  - Cue-level **`Joystick`** toggle on the 2D Stage Pad (disarming waits until an off-cue's fade duration finishes) plus sticky **Joystick Override** lock with live status badge showing the overridden slot name (`● OVERRIDE: <Spot>`).
+  - **Button Mappings** table (`Input` | `Parameter / Utility` | `Mode` | `Value` | `Press` | `Time`) supporting `Value` vs live `Slider` ride mode, **`Trigger` vs `Hold`** behavior, **timed fade-in/fade-out** (`0.00–30.00 s`, safe under rapid repeated taps), **Hot Strobe**, **Color/Gobo steps**, and **live press-glow** (green = mapped, amber = double-mapped).
 - **Chase Library & Effects**: Step builder, persistent `ChasePreset` library, `0 ms` nonstop crossfades, live **`▶ Preview Chase`**, and quick **`+ Chase Step`**.
 - **OSC & MIDI Show Control**: Offline library (`core/osc_profiles.json`) with **21 mainstream sound/lighting/VJ console presets**, filtered templates, live dB/% → argument slider, `● Record New Cue`, and incoming OSC/MIDI triggers.
 - **Cards Inspector & Web Remote (`http://<local-ip>:7774`)**:
   - Up to **8×6 responsive trigger cards**, right-click **`Add to Card(s)`** from the cuelist (auto-assigns `C1`, `C2`, … numbers), **`Clear All`** with confirmation, and full undo/redo.
-  - Browser Web Remote on port **`7774`** with **Cue List** + **Cards**, **drag-to-reorder panels** (`⠿` left handle) persisted across restarts, live timers, per-cue `×` fade-out stop buttons, hotkeys (`Space` / `P` / `Esc`), and disconnect guard.
+  - Browser Web Remote on port **`7774`** with collapsible, **drag-to-reorder panels** (`⠿` left handle, persisted across restarts): **Transport** (`GO` / `Pause` / `Stop`), **Cue List**, **Cards**, and **Followspot / Joystick** (touch thumbstick + absolute pad, HTML5 Gamepad API support for Pi/tablet/browser, `HOLD STROBE`, `OVERRIDE`, `Fine`/`Fast`, `Park`/`Home`, `Spot Dim`, `Zoom`, Color/Gobo chips; defaults to `Unassigned (None)` and greys out disabled or local-only slots).
 - **Show Safety & Exit Prompt**: Single-row `GO`/`STOP` toolbar with debounce countdown (`Safety On`), Show Lock (`Cmd+L`), Audition mode, Preflight checker, and combined **Exit QCue** prompt (Save/Discard + optional **Zero out all lights** with **Keep Pan/Tilt positions**).
 
 ## Quick Start (macOS 12+ Intel / Apple Silicon)
@@ -47,5 +52,5 @@ Double-click **`Build QCue LX.command`** (or run `./scripts/build_mac_app.sh`) t
 ## Running Tests
 
 ```bash
-.venv/bin/python3 -m unittest tests/test_artnet.py tests/test_engine.py tests/test_show_model.py tests/test_custom_fixtures_and_groups.py tests/test_preflight_and_ui.py tests/test_cuelist_rules_and_reorder.py tests/test_grouping_timeline_playlist.py -v
+.venv/bin/python3 -m unittest tests/test_artnet.py tests/test_engine.py tests/test_show_model.py tests/test_custom_fixtures_and_groups.py tests/test_preflight_and_ui.py tests/test_cuelist_rules_and_reorder.py tests/test_grouping_timeline_playlist.py tests/test_joystick_followspot.py -v
 ```
