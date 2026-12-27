@@ -39,7 +39,8 @@ class PreflightTests(unittest.TestCase):
         # Lighting is the default first tab in QCue LX
         self.assertIs(win.inspector_tabs.currentWidget(), win.light_inspector)
         self.assertEqual(win.inspector_tabs.tabText(0), "Lighting")
-        self.assertEqual(win.inspector_tabs.tabText(1), "Basics")
+        self.assertEqual(win.inspector_tabs.tabText(1), "Special LX")
+        self.assertEqual(win.inspector_tabs.tabText(2), "Basics")
 
         # Verify default show loaded, undo add cue, show lock, P/V/GO/Panic actions
         initial_count = len(win.engine.show.cues)

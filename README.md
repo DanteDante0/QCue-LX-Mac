@@ -30,12 +30,17 @@
   - **Explicit input isolation** per slot: `Unassigned (None)`, `Web Remote Only`, or a specific local controller (preventing accidental overlap or cross-talk across spots).
   - Cue-level **`Joystick`** toggle on the 2D Stage Pad (disarming waits until an off-cue's fade duration finishes) plus sticky **Joystick Override** lock with live status badge showing the overridden slot name (`● OVERRIDE: <Spot>`).
   - **Button Mappings** table (`Input` | `Parameter / Utility` | `Mode` | `Value` | `Press` | `Time`) supporting `Value` vs live `Slider` ride mode, **`Trigger` vs `Hold`** behavior, **timed fade-in/fade-out** (`0.00–30.00 s`, safe under rapid repeated taps), **Hot Strobe**, **Color/Gobo steps**, and **live press-glow** (green = mapped, amber = double-mapped).
+- **Special LX (Independent Lighting Overlays)**:
+  - Dedicated **`Special LX`** tab (compact centered card) for toggleable house lights, work lights, or specials that **ignore GO, Stop, and Panic** and **persist across regular Light Cue changes**.
+  - Right-click fixtures or groups in **`Lighting`** to create or update a Special LX with only the selected fixtures and their current parameters.
+  - Inline editable **`Name`**, **`Duration (ms)`**, and **`Hotkey`** columns (plus fixture count and live **`● ACTIVE` / `OFF`** status); multiple Specials stack independently.
+  - Active Specials appear in the **Active / Running Cues** sidebar in amber with an **`×`** manual override button, and link cleanly to **Cards** and **Web Remote** cards.
 - **Chase Library & Effects**: Step builder, persistent `ChasePreset` library, `0 ms` nonstop crossfades, live **`▶ Preview Chase`**, and quick **`+ Chase Step`**.
 - **OSC & MIDI Show Control**: Offline library (`core/osc_profiles.json`) with **21 mainstream sound/lighting/VJ console presets**, filtered templates, live dB/% → argument slider, `● Record New Cue`, and incoming OSC/MIDI triggers.
 - **Cards Inspector & Web Remote (`http://<local-ip>:7774`)**:
   - Up to **8×6 responsive trigger cards**, right-click **`Add to Card(s)`** from the cuelist (auto-assigns `C1`, `C2`, … numbers), **`Clear All`** with confirmation, and full undo/redo.
   - Browser Web Remote on port **`7774`** with collapsible, **drag-to-reorder panels** (`⠿` left handle, persisted across restarts): **Transport** (`GO` / `Pause` / `Stop`), **Cue List**, **Cards**, and **Followspot / Joystick** (touch thumbstick + absolute pad, HTML5 Gamepad API support for Pi/tablet/browser, `HOLD STROBE`, `OVERRIDE`, `Fine`/`Fast`, `Park`/`Home`, `Spot Dim`, `Zoom`, Color/Gobo chips; defaults to `Unassigned (None)` and greys out disabled or local-only slots).
-- **Show Safety & Exit Prompt**: Single-row `GO`/`STOP` toolbar with debounce countdown (`Safety On`), Show Lock (`Cmd+L`), Audition mode, Preflight checker, and combined **Exit QCue** prompt (Save/Discard + optional **Zero out all lights** with **Keep Pan/Tilt positions**).
+- **Show Safety & Exit Prompt**: Single-row `GO`/`STOP` toolbar with debounce countdown (`Safety On`), configurable **`Double-Esc Lights`** setting (`Ignore lights (default)` / `Blackout lights`), Show Lock (`Cmd+L`), Audition mode, Preflight checker, and combined **Exit QCue** prompt (Save/Discard + optional **Zero out all lights** with **Keep Pan/Tilt positions**).
 
 ## Quick Start (macOS 12+ Intel / Apple Silicon)
 
