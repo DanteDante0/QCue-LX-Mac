@@ -22,7 +22,7 @@
 - **40 Hz Art-Net DMX Lighting**:
   - Bundled library of **29 fixture profiles** (`fixtures/profiles.json`) covering mainstream LED pars, bars, bi-color panels, blinders, strobes, hazers, and moving heads (wash/spot/beam), with a **searchable profile picker** (recently used profiles pinned to the top) and **Edit / Save as New Profile** editor.
   - Clean empty patch on new shows with a proactive **`Load patch from show:`** bar to import fixtures, groups, and custom profiles from existing `.cueshow` files; plus CSV/JSON patch export/import.
-  - Smart DMX **auto-addressing**, **batch fixture patching** (`×1`–`×64`), narrower universe/address fields, and `Enter` in **Fixture Label** triggers **`+ Add Fixture`**.
+  - Smart DMX **auto-addressing**, **batch fixture patching** (`×1`–`×99`), narrower universe/address fields, and `Enter` in **Fixture Label** triggers **`+ Add Fixture`**.
   - HSV color wheel with **21-slot (3×7) persistent favorite colors** (right-click a swatch to add it as a Joystick color preset), expanded full-width dimmer/RGBWAUV/extra channel sliders with non-elided clickable labels (extract parameter & value into Joystick mappings), **`Match Color`** compact toggle, and a 16-bit pan/tilt **2D Stage Pad** with editable `Pan`/`Tilt` spinboxes, boot-recalled **`Home`**, and **`Invert H` / `Invert V` / `Joystick`** toggle buttons.
   - Triggering any `LightCue` or `ChaseCue` clears stale live inspector overrides so programmed cues transition smoothly.
 - **Followspot / Joystick Control (`Lighting → Joystick`)**:
