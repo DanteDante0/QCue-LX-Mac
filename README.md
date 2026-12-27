@@ -54,3 +54,11 @@ Double-click **`Build QCue LX.command`** (or run `./scripts/build_mac_app.sh`) t
 ```bash
 .venv/bin/python3 -m unittest tests/test_artnet.py tests/test_engine.py tests/test_show_model.py tests/test_custom_fixtures_and_groups.py tests/test_preflight_and_ui.py tests/test_cuelist_rules_and_reorder.py tests/test_grouping_timeline_playlist.py tests/test_joystick_followspot.py -v
 ```
+
+## License
+
+Copyright (C) 2026 Dante (`DanteDante0`).
+
+**QCue LX** is free, open-source software released under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**. You are free to use, study, share, and modify it under the terms of GPL-3.0; any distributed forks or derivative works must remain open-source under GPL-3.0 with appropriate credit.
+
+This software is provided **"AS IS"**, without warranty of any kind. Forks or redistributed modified versions should use a distinct name and icon rather than **QCue** / **QCue LX**.
