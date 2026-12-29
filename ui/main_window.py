@@ -73,6 +73,7 @@ from ui.cue_table import CueTableModel, CueTableView, HotkeyEdit
 from core.web_remote import WebRemoteServer
 from ui.cards_inspector import CardsInspectorWidget
 from ui.special_lx_panel import SpecialLxPanelWidget
+from ui.access_panel import AccessPanelWidget
 from ui.group_inspector import GroupInspectorWidget
 from ui.light_inspector import LightInspectorWidget
 from ui.slider_utils import make_toggle_button
@@ -530,7 +531,7 @@ class CueSnapshotCommand(QUndoCommand):
         try:
             self.win.cue_model.refresh_all()
             row = self.win.cue_model.row_for_cue(self.cue_id)
-            if row is not None:
+            if row >= 0:
                 self.win.cue_table.selectRow(row)
             self.win._sync_inspector_to_cue(restored)
         finally:
@@ -636,6 +637,12 @@ class ShowSettingsDialog(QDialog):
         self.debounce_spin.setSuffix(" ms")
         self.debounce_spin.setToolTip("Prevents accidental double-taps of Spacebar/GO (set to 0 ms to disable)")
         self.debounce_spin.setValue(show.settings.go_debounce_ms)
+        self.alt_go_edit = QLineEdit(str(getattr(show.settings, "alt_go_key", "") or ""))
+        self.alt_go_edit.setPlaceholderText("e.g. PgDown, Right, F9")
+        self.alt_go_edit.setToolTip("Optional extra key for GO (great for presenter remote clickers)")
+        self.alt_stop_edit = QLineEdit(str(getattr(show.settings, "alt_stop_key", "") or ""))
+        self.alt_stop_edit.setPlaceholderText("e.g. PgUp, B, F10")
+        self.alt_stop_edit.setToolTip("Optional extra key for STOP / Panic (great for presenter remote clickers)")
 
         layout.addRow("Art-Net Interface IP:", self.ip_edit)
         layout.addRow("Art-Net Subnet Mask:", self.subnet_edit)
@@ -643,6 +650,8 @@ class ShowSettingsDialog(QDialog):
         layout.addRow("Stop Fade Duration:", self.panic_spin)
         layout.addRow("Double-Esc Lights:", self.double_esc_lights_combo)
         layout.addRow("Trigger GO Safety (Debounce):", self.debounce_spin)
+        layout.addRow("Clicker / Alt GO Key:", self.alt_go_edit)
+        layout.addRow("Clicker / Alt STOP Key:", self.alt_stop_edit)
         layout.addRow("Cue Numbering:", self.auto_number_chk)
         tabs.addTab(gen_w, "General & Art-Net")
 
@@ -694,6 +703,8 @@ class ShowSettingsDialog(QDialog):
             self.double_esc_lights_combo.currentData() or "ignore"
         )
         self._show.settings.go_debounce_ms = self.debounce_spin.value()
+        self._show.settings.alt_go_key = self.alt_go_edit.text().strip()
+        self._show.settings.alt_stop_key = self.alt_stop_edit.text().strip()
         self._show.settings.default_follow_mode = self.def_follow.currentText()
         self._show.settings.default_light_fade_ms = self.def_light_fade.value()
         for ctype, cb in self.follow_by_type_combos.items():
@@ -756,6 +767,9 @@ class ShowCueMainWindow(QMainWindow):
 
     _remote_layout_changed = Signal(object)
     _joystick_status_dirty = Signal()
+    _engine_state_changed = Signal(str)
+    _engine_notice = Signal(str)
+    _access_log_dirty = Signal()
 
     def __init__(
         self,
@@ -829,9 +843,11 @@ class ShowCueMainWindow(QMainWindow):
             app.focusChanged.connect(self._on_focus_changed)
             app.installEventFilter(self)
 
+        self._engine_state_changed.connect(self._on_engine_state_change)
+        self._engine_notice.connect(self._show_notice)
         self.engine.set_callbacks(
-            on_state_change=self._on_engine_state_change,
-            on_notice=self._show_notice,
+            on_state_change=self._engine_state_changed.emit,
+            on_notice=self._engine_notice.emit,
         )
 
     def _build_ui(self) -> None:
@@ -996,6 +1012,7 @@ class ShowCueMainWindow(QMainWindow):
             "Groups": ("#374a2c", "#76a35b"),    # Muted sage
             "OSC": ("#54332a", "#bf715c"),       # Muted terracotta
             "Cards": ("#4d3145", "#b06c9b"),     # Muted dusty rose
+            "Access": ("#2b3f4f", "#5c9ec4"),    # Muted steel blue
         }
         self.inspector_tabs.setTabBar(_ColoredTabBar(tab_colors, self.inspector_tabs))
         self.inspector_tabs.setElideMode(Qt.ElideNone)
@@ -1018,6 +1035,8 @@ class ShowCueMainWindow(QMainWindow):
         self.inspector_tabs.addTab(self.group_inspector, "Groups")
         self.inspector_tabs.addTab(self.osc_inspector, "OSC")
         self.inspector_tabs.addTab(self.cards_inspector, "Cards")
+        self.access_panel = AccessPanelWidget(web_remote=None, parent=self)
+        self.inspector_tabs.addTab(self.access_panel, "Access")
 
         insp_layout.addWidget(self.inspector_tabs)
 
@@ -1101,6 +1120,9 @@ class ShowCueMainWindow(QMainWindow):
 
         default_port = int(getattr(self.engine.show.settings, "web_remote_port", 7774) or 7774)
         self.web_remote = WebRemoteServer(self.engine, port=default_port, joystick_engine=self.joystick)
+        self.access_panel.set_web_remote(self.web_remote)
+        self._access_log_dirty.connect(self.access_panel.refresh_log)
+        self.web_remote.set_access_log_callback(self._access_log_dirty.emit)
         _saved_layout = None
         try:
             _raw_layout = QSettings("QCue", "QCueLX").value("web_remote/layout", None)
@@ -2014,6 +2036,11 @@ class ShowCueMainWindow(QMainWindow):
         QShortcut(QKeySequence("Alt+Down"), self.cue_table, activated=lambda: self._nudge_selected_row(1))
 
     def _bind_show_to_ui(self) -> None:
+        self._restoring_undo = True
+        try:
+            self.undo_stack.clear()
+        finally:
+            self._restoring_undo = False
         self.cue_model.refresh_all()
         if hasattr(self, "joystick"):
             self.joystick.configure_from_show(self.engine.show)
@@ -2022,6 +2049,7 @@ class ShowCueMainWindow(QMainWindow):
         self.special_lx_panel.bind_show(self.engine.show)
         self.group_inspector.bind_show(self.engine.show)
         self.cards_inspector.bind_show(self.engine.show)
+        self.access_panel.bind_show(self.engine.show)
         wr_port = int(getattr(self.engine.show.settings, "web_remote_port", 7774) or 7774)
         if hasattr(self, "web_remote_port_spin") and self.web_remote_port_spin.value() != wr_port:
             self.web_remote_port_spin.blockSignals(True)
@@ -2043,10 +2071,45 @@ class ShowCueMainWindow(QMainWindow):
         self._schedule_preflight()
         skipped = list(getattr(self.engine.show, "_skipped_cue_types", []) or [])
         if skipped:
+            orig_path = self._show_path
+            self._show_path = None
+            raw_name = orig_path.stem if orig_path is not None else (self.engine.show.show_name or "Show")
+            base_name = raw_name.strip() or "Show"
+            if not base_name.lower().endswith(" lx"):
+                suggested = f"{base_name} LX.cueshow"
+            else:
+                suggested = f"{base_name}.cueshow"
+            default_dest = str((orig_path.parent / suggested) if orig_path else suggested)
+            self._update_window_title()
             self.statusBar().showMessage(
-                f"Omitted {len(skipped)} non-lighting cue(s) from show file (use Save As to preserve original).",
-                7000,
+                f"Omitted {len(skipped)} non-lighting cue(s). Original file protected — Save As '{suggested}'.",
+                8000,
             )
+            if QApplication.instance().platformName() != "offscreen":
+                reply = QMessageBox.question(
+                    self,
+                    "Full QCue Show Opened in QCue LX",
+                    f"This show contained {len(skipped)} non-lighting cue(s) that QCue LX omitted.\n\n"
+                    f"To avoid overwriting the original file, would you like to Save As '{suggested}' now?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes,
+                )
+                if reply == QMessageBox.Yes:
+                    dest, _ = QFileDialog.getSaveFileName(
+                        self, "Save LX Copy As", default_dest, "ShowCue (*.cueshow)"
+                    )
+                    if dest:
+                        self._show_path = Path(dest)
+                        generic_names = {
+                            "",
+                            "Untitled Show",
+                            "New ShowCue Production",
+                            "New QCue Production",
+                            "New QCue LX Production",
+                        }
+                        if (self.engine.show.show_name or "").strip() in generic_names:
+                            self.engine.show.show_name = self._show_path.stem
+                        self.save_current_show()
         self.cue_table.setFocus(Qt.OtherFocusReason)
 
     def _selected_cues(self) -> list[BaseCue]:
@@ -2497,6 +2560,9 @@ class ShowCueMainWindow(QMainWindow):
                 self.inspector_tabs.isAncestorOf(obj)
                 and obj is not self.inspector_tabs.tabBar()
                 and not self.inspector_tabs.tabBar().isAncestorOf(obj)
+                and not (hasattr(self, "special_lx_panel") and self.special_lx_panel.isAncestorOf(obj))
+                and not (hasattr(self, "cards_inspector") and self.cards_inspector.isAncestorOf(obj))
+                and not (hasattr(self, "access_panel") and self.access_panel.isAncestorOf(obj))
             ):
                 if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.Wheel):
                     self.show_lock_toast()
@@ -2555,7 +2621,7 @@ class ShowCueMainWindow(QMainWindow):
                 return True
         if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
             fw = QApplication.focusWidget()
-            if fw is not None and self.isAncestorOf(fw):
+            if fw is not None and fw.window() is self and self.isAncestorOf(fw):
                 spin = fw.parent() if isinstance(fw.parent(), (QSpinBox, QDoubleSpinBox)) else (
                     fw if isinstance(fw, (QSpinBox, QDoubleSpinBox)) else None
                 )
@@ -2566,11 +2632,15 @@ class ShowCueMainWindow(QMainWindow):
                     return True
                 if isinstance(fw, QLineEdit):
                     fw.returnPressed.emit()
-                    fw.editingFinished.emit()
                     fw.clearFocus()
                     self.cue_table.setFocus(Qt.OtherFocusReason)
                     return True
-        if event.type() == QEvent.KeyPress and self._is_spacebar_armed():
+        if (
+            event.type() == QEvent.KeyPress
+            and QApplication.activeModalWidget() is None
+            and (self.isActiveWindow() or QApplication.instance().platformName() == "offscreen")
+            and self._is_spacebar_armed()
+        ):
             if event.key() == Qt.Key_P and not (
                 event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)
             ):
@@ -2599,6 +2669,14 @@ class ShowCueMainWindow(QMainWindow):
                         m = sorted((p for p in parts if p in mod_order), key=lambda p: mod_order[p])
                         k = [p for p in parts if p not in mod_order]
                         return "+".join(m + k)
+                    alt_go = str(getattr(self.engine.show.settings, "alt_go_key", "") or "").strip()
+                    alt_stop = str(getattr(self.engine.show.settings, "alt_stop_key", "") or "").strip()
+                    if alt_go and _norm_hk(alt_go) == pressed_norm:
+                        self._trigger_go()
+                        return True
+                    if alt_stop and _norm_hk(alt_stop) == pressed_norm:
+                        self._trigger_panic()
+                        return True
                     matched = [
                         cue
                         for cue in self.engine.show.cues
@@ -2750,8 +2828,18 @@ class ShowCueMainWindow(QMainWindow):
         self.cue_model.set_locked(locked)
         self.cue_table.set_locked(locked)
         self.light_inspector.set_locked(locked)
+        if hasattr(self, "special_lx_panel"):
+            self.special_lx_panel.set_locked(locked)
+        if hasattr(self, "cards_inspector"):
+            self.cards_inspector.set_locked(locked)
+        if hasattr(self, "access_panel"):
+            self.access_panel.set_locked(locked)
         self.add_cue_btn.setEnabled(not locked)
         self.group_sel_btn.setEnabled(not locked)
+        if hasattr(self, "auto_num_chk"):
+            self.auto_num_chk.setEnabled(not locked)
+        if hasattr(self, "web_remote_port_spin"):
+            self.web_remote_port_spin.setEnabled(not locked)
 
     def _nudge_selected_row(self, delta: int) -> None:
         if self.engine.show.settings.show_locked:
@@ -3133,6 +3221,9 @@ class ShowCueMainWindow(QMainWindow):
         dlg.activateWindow()
 
     def _open_settings_dialog(self) -> None:
+        if self.engine.show.settings.show_locked:
+            self.show_lock_toast()
+            return
         dlg = getattr(self, "_settings_dlg", None)
         if dlg is None or not dlg.isVisible():
             if dlg is not None:
@@ -3559,8 +3650,15 @@ class ShowCueMainWindow(QMainWindow):
 
     def _update_window_title(self) -> None:
         if self._show_path is not None:
-            sname = self.engine.show.show_name
-            label = self._show_path.stem if sname in ("", "Untitled Show") else sname
+            sname = (self.engine.show.show_name or "").strip()
+            generic_names = {
+                "",
+                "Untitled Show",
+                "New ShowCue Production",
+                "New QCue Production",
+                "New QCue LX Production",
+            }
+            label = self._show_path.stem if sname in generic_names else sname
             self.setWindowTitle(f"QCue LX — {label} ({self._show_path.name})")
         else:
             self.setWindowTitle("QCue LX — Lighting Control")

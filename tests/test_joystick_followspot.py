@@ -360,15 +360,19 @@ class JoystickFollowspotTests(unittest.TestCase):
         win.light_inspector.joy_arm_btn.setChecked(True)
         self.assertTrue(q_next.joystick_armed)
 
-        # Verify Profile Apply button is disabled until profile selection actually changes
+        # Verify Profile auto-applies on selection change (Apply button hidden) and supports Undo
         jp = win.light_inspector.joystick_panel
-        self.assertFalse(jp.apply_prof_btn.isEnabled())
+        self.assertTrue(jp.apply_prof_btn.isHidden())
+        orig_pid = jp._current_slot()["profile_id"]
         alt_idx = 1 if jp.profile_combo.count() > 1 else 0
         if jp.profile_combo.count() > 1:
+            alt_pid = str(jp.profile_combo.itemData(alt_idx))
             jp.profile_combo.setCurrentIndex(alt_idx)
-            self.assertTrue(jp.apply_prof_btn.isEnabled())
-            jp.apply_prof_btn.click()
-            self.assertFalse(jp.apply_prof_btn.isEnabled())
+            self.assertEqual(jp._current_slot()["profile_id"], alt_pid)
+            win.undo_stack.undo()
+            self.assertEqual(jp._current_slot()["profile_id"], orig_pid)
+            win.undo_stack.redo()
+            self.assertEqual(jp._current_slot()["profile_id"], alt_pid)
 
         # Verify clickable parameter extraction + Value vs Slider toggle mode
         win.light_inspector._left_tabs.setCurrentWidget(jp)
@@ -462,10 +466,11 @@ class JoystickFollowspotTests(unittest.TestCase):
         win.joystick.step(0.025)
         self.assertEqual(rt_trig.dimmer_override, 0)
 
-        # Verify new Press (Trigger vs Hold) and Time (fade_ms) columns on Button Mappings
-        self.assertEqual(jp.map_table.columnCount(), 6)
+        # Verify Press (Trigger/Hold/Toggle), Time (fade_ms), and Color columns on Button Mappings
+        self.assertEqual(jp.map_table.columnCount(), 7)
         self.assertEqual(jp.map_table.horizontalHeaderItem(4).text(), "Press")
         self.assertEqual(jp.map_table.horizontalHeaderItem(5).text(), "Time")
+        self.assertEqual(jp.map_table.horizontalHeaderItem(6).text(), "Color")
 
         # 1) Hold + 0.00s: dimmer snaps to 200 while held and reverts cleanly on release
         slot_cfg = win.engine.show.joystick_slots[0]
@@ -499,9 +504,9 @@ class JoystickFollowspotTests(unittest.TestCase):
         jp._syncing = True
         jp._rebuild_mappings_table(slot_cfg)
         jp._syncing = False
-        self.assertTrue(jp.map_table.cellWidget(0, 4).isChecked())
+        self.assertEqual(jp.map_table.cellWidget(0, 4).property("pressMode"), "hold")
         self.assertEqual(jp.map_table.cellWidget(0, 4).text(), "Hold")
-        self.assertFalse(jp.map_table.cellWidget(1, 4).isChecked())
+        self.assertEqual(jp.map_table.cellWidget(1, 4).property("pressMode"), "trigger")
         self.assertEqual(jp.map_table.cellWidget(1, 4).text(), "Trigger")
         self.assertAlmostEqual(jp.map_table.cellWidget(1, 5).value(), 1.0, places=2)
 

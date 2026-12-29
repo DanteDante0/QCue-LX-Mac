@@ -93,7 +93,14 @@ class CueEngineTests(unittest.TestCase):
         self.assertEqual(eng.pause_resume_cue(lc.id), CueState.PAUSED)
         self.assertEqual(eng.pause_resume_cue(lc.id), CueState.RUNNING)
 
-        # Single Escape -> fade_out; double Escape within 500ms -> hard_blackout
+        # Default double-Esc ignores lights
+        self.assertEqual(eng.panic(), "fade_out")
+        clk.advance_ms(200)
+        self.assertEqual(eng.panic(), "hard_stop_ignore_lights")
+
+        # When configured to blackout lights -> hard_blackout
+        show.settings.double_esc_lights_mode = "blackout"
+        clk.advance_ms(1000)
         self.assertEqual(eng.panic(), "fade_out")
         clk.advance_ms(200)
         self.assertEqual(eng.panic(), "hard_blackout")

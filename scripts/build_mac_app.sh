@@ -48,6 +48,7 @@ pyinstaller \
     --hidden-import core.help_content \
     --hidden-import ui.help_dialog \
     --hidden-import ui.special_lx_panel \
+    --hidden-import ui.access_panel \
     --exclude-module tkinter \
     --exclude-module PySide6.QtWebEngineCore \
     --exclude-module PySide6.QtWebEngineWidgets \
